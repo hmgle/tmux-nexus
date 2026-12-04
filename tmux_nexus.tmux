@@ -5,10 +5,22 @@ CURRENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/utils.sh
 source "$CURRENT_DIR/scripts/utils.sh"
 
+tnx_set_option_literal() {
+    local option="$1"
+    local value="$2"
+    # tmux treats a trailing unescaped ';' on a CLI argument as a command separator.
+    case "$value" in
+        *';') value="${value%;}\\;" ;;
+    esac
+    tmux set-option -gq "$option" "$value"
+}
+
 search_command="$(tnx_shell_quote "$CURRENT_DIR/tnx") search"
 pane_search_command="$search_command --scope pane --target #{pane_id}"
-prompt_search_template='set-option -gq @tmux_nexus_last_query_#{client_pid} "%%%"; run-shell -b "##{q:@tmux_nexus_bin} search --query-option @tmux_nexus_last_query_#{client_pid} --require-query"'
-pane_prompt_search_template='set-option -gq @tmux_nexus_last_query_#{client_pid} "%%%"; run-shell -b "##{q:@tmux_nexus_bin} search --scope pane --target ##{pane_id} --query-option @tmux_nexus_last_query_#{client_pid} --require-query"'
+# shellcheck disable=SC2016
+prompt_search_command='s=$(tmux show-option -gqv @tmux_nexus_prompt_script) && exec "$s" all #{client_pid} "" #{q:client_name}'
+# shellcheck disable=SC2016
+pane_prompt_search_command='s=$(tmux show-option -gqv @tmux_nexus_prompt_script) && exec "$s" pane #{client_pid} #{pane_id} #{q:client_name}'
 motion_command="$(tnx_shell_quote "$CURRENT_DIR/scripts/motion-s.sh") #{client_pid} #{window_id} #{q:client_name}"
 motion2_command="$(tnx_shell_quote "$CURRENT_DIR/scripts/motion-s2.sh") #{client_pid} #{window_id} #{q:client_name}"
 manager_command="$(tnx_shell_quote "$CURRENT_DIR/tnx") manage"
@@ -37,14 +49,9 @@ prompt_query="${prompt_query:-${TNX_PROMPT_QUERY:-0}}"
 
 case "$prompt_query" in
     1|true|yes|on)
-        tnx_bin="$CURRENT_DIR/tnx"
-        # tmux treats a trailing unescaped ';' on a CLI argument as a command separator.
-        case "$tnx_bin" in
-            *';') tnx_bin="${tnx_bin%;}\\;" ;;
-        esac
-        tmux set-option -gq "@tmux_nexus_bin" "$tnx_bin"
-        tmux bind-key "$launch_key" command-prompt -F -p "history search:" -T search \
-            "$prompt_search_template"
+        tnx_set_option_literal "@tmux_nexus_bin" "$CURRENT_DIR/tnx"
+        tnx_set_option_literal "@tmux_nexus_prompt_script" "$CURRENT_DIR/scripts/search-prompt.sh"
+        tmux bind-key "$launch_key" run-shell "$prompt_search_command"
         ;;
     *)
         tmux bind-key "$launch_key" run-shell -b "$search_command"
@@ -54,8 +61,7 @@ esac
 if [ -n "$pane_key" ]; then
     case "$prompt_query" in
         1|true|yes|on)
-            tmux bind-key "$pane_key" command-prompt -F -p "pane history search:" -T search \
-                "$pane_prompt_search_template"
+            tmux bind-key "$pane_key" run-shell "$pane_prompt_search_command"
             ;;
         *)
             tmux bind-key "$pane_key" run-shell -b "$pane_search_command"

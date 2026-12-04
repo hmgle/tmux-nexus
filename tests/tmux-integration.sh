@@ -359,7 +359,7 @@ try:
     gate_started = tmp / "gate-started"
     gate_release = tmp / "gate-release"
 
-    for dir_name in ("plugin-%1", "plugin-#W"):
+    for dir_name in ("plugin-%1", "plugin-#W", "plugin\nnewline"):
         install_dir = tmp / dir_name
         shutil.copytree(root / "scripts", install_dir / "scripts")
         shutil.copy2(root / "tmux_nexus.tmux", install_dir / "tmux_nexus.tmux")
@@ -383,17 +383,17 @@ try:
         tmux("select-window", "-t", pane)
         output.clear()
         os.write(master, b"\x02g")
-        wait_until(lambda: b"history search:" in output, f"{dir_name} history search prompt")
+        wait_until(lambda: b"history search:" in output, f"{dir_name!r} history search prompt")
         os.write(master, query.encode("utf-8") + b"\r")
         wait_until(
             lambda: tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}\t#{copy_cursor_line}") == f"1\t{pane_line}"
             or tmux("display-message", "-p", "-t", other, "#{pane_in_mode}\t#{copy_cursor_line}") == f"1\t{other_line}",
-            f"{dir_name} jump after global prompt search",
+            f"{dir_name!r} jump after global prompt search",
         )
         # Read fake-fzf output only after the jump completes so writes have finished.
         matches = log_file.read_text()
-        assert pane_line in matches and other_line in matches, f"{dir_name} unexpected global matches: {matches!r}"
-        assert "noise line" not in matches, f"{dir_name} unfiltered noise in global matches: {matches!r}"
+        assert pane_line in matches and other_line in matches, f"{dir_name!r} unexpected global matches: {matches!r}"
+        assert "noise line" not in matches, f"{dir_name!r} unfiltered noise in global matches: {matches!r}"
         for target in (pane, other):
             if tmux("display-message", "-p", "-t", target, "#{pane_in_mode}") == "1":
                 tmux("send-keys", "-t", target, "-X", "cancel")
@@ -409,24 +409,76 @@ try:
         tmux("set-option", "-g", "@tnx_test_gate", "1")
         output.clear()
         os.write(master, b"\x02/")
-        wait_until(lambda: b"pane history search:" in output, f"{dir_name} pane history search prompt")
+        wait_until(lambda: b"pane history search:" in output, f"{dir_name!r} pane history search prompt")
         os.write(master, query.encode("utf-8") + b"\r")
-        wait_until(lambda: gate_started.exists(), f"{dir_name} background pane search start")
+        wait_until(lambda: gate_started.exists(), f"{dir_name!r} background pane search start")
         tmux("select-window", "-t", pane)
         tmux("set-option", "-g", "@tnx_test_gate", "0")
         gate_release.write_text("go\n")
         wait_until(
             lambda: tmux("display-message", "-p", "-t", other, "#{pane_in_mode}\t#{copy_cursor_line}") == f"1\t{other_line}",
-            f"{dir_name} jump back to originating pane %1",
+            f"{dir_name!r} jump back to originating pane %1",
         )
         pane_matches = log_file.read_text()
         assert other_line in pane_matches and pane_line not in pane_matches, (
-            f"{dir_name} pane search drifted to active pane: {pane_matches!r}"
+            f"{dir_name!r} pane search drifted to active pane: {pane_matches!r}"
         )
         tmux("send-keys", "-t", other, "-X", "cancel")
         tmux("select-window", "-t", pane)
 
-    # 3. Empty prompt submission and Escape cancel cleanly without invoking fzf.
+    # 3. Concurrent prompt submissions from the same client do not clobber each
+    #    other's query option: an empty second submission must leave the paused
+    #    first search's query intact.
+    if log_file.exists():
+        log_file.unlink()
+    for marker in (gate_started, gate_release):
+        if marker.exists():
+            marker.unlink()
+    tmux("set-option", "-g", "@tnx_test_gate", "1")
+    output.clear()
+    os.write(master, b"\x02g")
+    wait_until(lambda: b"history search:" in output, "first concurrent prompt")
+    os.write(master, query.encode("utf-8") + b"\r")
+    wait_until(lambda: gate_started.exists(), "first concurrent search paused")
+    tmux("set-option", "-g", "@tnx_test_gate", "0")
+    output.clear()
+    os.write(master, b"\x02g")
+    wait_until(lambda: b"history search:" in output, "second concurrent prompt")
+    os.write(master, b"\r")
+    drain(0.2)
+    gate_release.write_text("go\n")
+    wait_until(
+        lambda: tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}\t#{copy_cursor_line}") == f"1\t{pane_line}"
+        or tmux("display-message", "-p", "-t", other, "#{pane_in_mode}\t#{copy_cursor_line}") == f"1\t{other_line}",
+        "first concurrent search jump after empty second submission",
+    )
+    concurrent_matches = log_file.read_text()
+    assert pane_line in concurrent_matches and other_line in concurrent_matches, (
+        f"concurrent submission clobbered query: {concurrent_matches!r}"
+    )
+    for target in (pane, other):
+        if tmux("display-message", "-p", "-t", target, "#{pane_in_mode}") == "1":
+            tmux("send-keys", "-t", target, "-X", "cancel")
+    tmux("select-window", "-t", pane)
+
+    # 4. Closing the originating pane while the pane-search prompt is open must
+    #    end the search instead of falling back to another pane.
+    ephemeral = tmux("new-window", "-P", "-F", "#{pane_id}", "sleep 60")
+    if log_file.exists():
+        log_file.unlink()
+    output.clear()
+    os.write(master, b"\x02/")
+    wait_until(lambda: b"pane history search:" in output, "ephemeral pane search prompt")
+    tmux("kill-pane", "-t", ephemeral)
+    drain(0.1)
+    os.write(master, query.encode("utf-8") + b"\r")
+    drain(0.3)
+    assert not log_file.exists(), f"closed-pane search unexpectedly ran against fallback pane: {log_file.read_text()!r}"
+    assert tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}") == "0"
+    assert tmux("display-message", "-p", "-t", other, "#{pane_in_mode}") == "0"
+    tmux("select-window", "-t", pane)
+
+    # 5. Empty prompt submission and Escape cancel cleanly without invoking fzf.
     for key, payload in [(b"g", b"\r"), (b"/", b"\r"), (b"g", b"\x1b")]:
         if log_file.exists():
             log_file.unlink()
