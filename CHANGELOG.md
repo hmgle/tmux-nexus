@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-04
+
+### Fixed
+- Motion prompts (`motion-s.sh`, `motion-s2.sh`, `motion-s2-second.sh`) now
+  double-quote `%%%` so tmux unescapes `~`, `"`, `$`, `;`, `\`, and preserves
+  `'` instead of storing backslash-escaped text and searching for `\`.
+- Motion preserves space characters when reading tmux query options, escapes
+  trailing `;` arguments for tmux CLI parsing in `motion-s2-submit.sh` and the
+  hint-window backend, handles `,` and `;` in the `motion 2/2:` prompt, and
+  passes overlay queries as `--query=<value>` so hyphen-prefixed patterns such
+  as `--` and `-h` work without changing public `--query` missing-value errors.
+- Prompt-based history search (`@tmux_nexus_prompt_query` / `TNX_PROMPT_QUERY`)
+  now runs `tnx search` on submission via `scripts/search-prompt.sh`, isolates
+  each submission's query option with `EXIT`-trap cleanup, captures the
+  originating pane ID at prompt-open time (with `--target` on pane-scoped
+  bindings too) so switching or closing panes cannot drift to another pane, and
+  loads the launcher path from tmux options so install directories containing
+  `%1`, `#W`, quotes, or newlines stay intact.
+
+### Validation
+- Added Rust unit tests for option whitespace preservation, trailing semicolon
+  escaping, and `--query=<value>` vs missing-value CLI parsing.
+- Added attached-terminal integration tests for motion `s`/`s2` special
+  characters and end-to-end `prompt_query` search across `%1`, `#W`, and
+  newline install paths, pane switching/closure, concurrent submissions, and
+  startup-error option cleanup.
+
 ## [0.9.0] - 2026-11-12
 
 ### Added
