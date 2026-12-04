@@ -54,7 +54,7 @@ pub struct MotionArgs {
     pub kind: MotionKind,
     #[arg(value_name = "PATTERN")]
     pub pattern: Option<String>,
-    #[arg(short = 'q', long = "query", allow_hyphen_values = true)]
+    #[arg(short = 'q', long = "query")]
     pub query: Option<String>,
     #[arg(long = "query-option", hide = true)]
     pub query_option: Option<String>,
@@ -344,8 +344,7 @@ fn overlay_args(
         exe.to_string(),
         "motion".into(),
         args.kind.as_str().into(),
-        "--query".into(),
-        pattern.to_string(),
+        format!("--query={pattern}"),
         "--target-window".into(),
         target_window.to_string(),
         "--overlay".into(),

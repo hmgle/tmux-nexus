@@ -44,7 +44,7 @@ enum Command {
 struct SearchArgs {
     #[arg(value_name = "QUERY")]
     positional_query: Option<String>,
-    #[arg(short = 'q', long = "query", allow_hyphen_values = true)]
+    #[arg(short = 'q', long = "query")]
     query: Option<String>,
     #[arg(short = 's', long = "scope", value_enum)]
     scope: Option<Scope>,
@@ -465,10 +465,11 @@ mod tests {
     use super::{App, Command};
 
     #[test]
-    fn motion_query_accepts_hyphen_and_symbol_values() {
+    fn motion_query_equals_form_accepts_hyphen_and_symbol_values() {
         for value in ["~", "-", "--", "-h", "-q", ";", " "] {
-            let app = App::try_parse_from(["tnx", "motion", "s2", "--query", value])
-                .unwrap_or_else(|err| panic!("failed to parse motion --query {value:?}: {err}"));
+            let arg = format!("--query={value}");
+            let app = App::try_parse_from(["tnx", "motion", "s2", &arg])
+                .unwrap_or_else(|err| panic!("failed to parse motion {arg:?}: {err}"));
             let Command::Motion(args) = app.command else {
                 panic!("expected motion subcommand");
             };
@@ -477,9 +478,15 @@ mod tests {
     }
 
     #[test]
-    fn search_query_accepts_hyphen_values() {
-        let app = App::try_parse_from(["tnx", "search", "--query", "--foo"])
-            .expect("search --query should accept leading hyphen");
+    fn query_without_value_does_not_swallow_following_flags() {
+        assert!(App::try_parse_from(["tnx", "search", "--query", "--help"]).is_err());
+        assert!(App::try_parse_from(["tnx", "motion", "s", "--query", "--help"]).is_err());
+    }
+
+    #[test]
+    fn search_query_equals_form_accepts_hyphen_values() {
+        let app = App::try_parse_from(["tnx", "search", "--query=--foo"])
+            .expect("search --query=<value> should accept leading hyphen");
         let Command::Search(args) = app.command else {
             panic!("expected search subcommand");
         };
