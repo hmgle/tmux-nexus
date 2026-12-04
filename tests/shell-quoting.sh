@@ -54,6 +54,17 @@ pane_env_binding="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix |
     grep -E 'prefix[[:space:]]+P[[:space:]].*tnx search --scope pane')"
 printf '%s\n' "$pane_env_binding" | grep -Fq 'plugin\\ space'
 
+TNX_PROMPT_QUERY=1 TNX_LAUNCH_KEY=Q TNX_PANE_KEY=W bash "$plugin/tmux_nexus.tmux"
+prompt_bindings="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix)"
+prompt_search_binding="$(printf '%s\n' "$prompt_bindings" |
+    grep -E 'prefix[[:space:]]+Q[[:space:]].*command-prompt.*history search:')"
+pane_prompt_binding="$(printf '%s\n' "$prompt_bindings" |
+    grep -E 'prefix[[:space:]]+W[[:space:]].*command-prompt.*pane history search:')"
+printf '%s\n' "$prompt_search_binding" | grep -Fq 'run-shell -b'
+printf '%s\n' "$prompt_search_binding" | grep -Fq -- '--query-option @tmux_nexus_last_query_#{client_pid} --require-query'
+printf '%s\n' "$pane_prompt_binding" | grep -Fq 'run-shell -b'
+printf '%s\n' "$pane_prompt_binding" | grep -Fq -- '--scope pane --query-option @tmux_nexus_last_query_#{client_pid} --require-query'
+
 "$REAL_TMUX" -L "$SOCKET" unbind-key F
 "$REAL_TMUX" -L "$SOCKET" set-option -g @tmux_nexus_manager_key ''
 bash "$plugin/tmux_nexus.tmux"

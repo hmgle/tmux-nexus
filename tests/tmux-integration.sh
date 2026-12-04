@@ -240,4 +240,174 @@ if ! printf '%s\n' "$failure" | grep -Fq 'failed to capture pane %9'; then
     exit 1
 fi
 
+# Exercise prompt_query bindings end to end through an attached tmux client.
+python3 - "$ROOT" "$BIN" "$TMP" <<'PY'
+import fcntl
+import os
+from pathlib import Path
+import pty
+import select
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+root = Path(sys.argv[1])
+bin_path = Path(sys.argv[2])
+tmp = Path(sys.argv[3]) / "prompt-query"
+tmp.mkdir()
+sock = str(tmp / "tmux.sock")
+real_tmux = shutil.which("tmux")
+
+fake_bin = tmp / "bin"
+fake_bin.mkdir()
+log_file = tmp / "fzf-input.txt"
+fake_fzf = fake_bin / "fzf"
+fake_fzf.write_text(
+    "#!/usr/bin/env bash\n"
+    f"cat > {shlex.quote(str(log_file))}\n"
+    "printf 'enter\\n'\n"
+    f"head -n 1 {shlex.quote(str(log_file))}\n"
+)
+fake_fzf.chmod(0o755)
+fake_fzf_tmux = fake_bin / "fzf-tmux"
+fake_fzf_tmux.write_text(fake_fzf.read_text())
+fake_fzf_tmux.chmod(0o755)
+
+env = {
+    k: v for k, v in os.environ.items()
+    if k not in ("TMUX", "TMUX_PANE") and not k.startswith("TNX_")
+}
+env.update({
+    "TERM": "xterm-256color",
+    "PATH": f"{fake_bin}:{env['PATH']}",
+    "TNX_BIN": str(bin_path),
+})
+
+def tmux(*args):
+    return subprocess.check_output(
+        [real_tmux, "-S", sock, *args], env=env, text=True, timeout=5,
+    ).removesuffix("\n")
+
+query = "~\"'$;\\needle"
+pane_line = f"pane-only {query}"
+other_line = f"other-only {query}"
+pane_file = tmp / "pane.txt"
+other_file = tmp / "other.txt"
+pane_file.write_text(f"noise line\n{pane_line}\n")
+other_file.write_text(f"other noise\n{other_line}\n")
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+attached = None
+output = bytearray()
+
+def drain(sec=0.04):
+    end = time.monotonic() + sec
+    while time.monotonic() < end:
+        if select.select([master], [], [], max(0, end - time.monotonic()))[0]:
+            output.extend(os.read(master, 65536))
+
+def wait_until(predicate, desc):
+    for _ in range(60):
+        drain(0.04)
+        if predicate():
+            return
+    raise AssertionError(f"prompt_query test timed out waiting for {desc}\n{tmux('show-messages')}")
+
+def setup():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+try:
+    pane = tmux(
+        "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+        "-P", "-F", "#{pane_id}",
+        f"cat {shlex.quote(str(pane_file))}; exec sleep 60",
+    )
+    other = tmux(
+        "new-window", "-d", "-P", "-F", "#{pane_id}",
+        f"cat {shlex.quote(str(other_file))}; exec sleep 60",
+    )
+    wait_until(lambda: pane_line in tmux("capture-pane", "-p", "-t", pane), "pane fixture")
+    wait_until(lambda: other_line in tmux("capture-pane", "-p", "-t", other), "other fixture")
+
+    tmux("set-environment", "-g", "PATH", env["PATH"])
+    tmux("set-environment", "-g", "TNX_BIN", str(bin_path))
+    tmux("set-option", "-g", "@tmux_nexus_prompt_query", "1")
+    tmux("set-option", "-g", "@tmux_nexus_pane_key", "/")
+
+    # Load tmux_nexus.tmux against the isolated server via a shim tmux in PATH.
+    load_bin = tmp / "load-bin"
+    load_bin.mkdir()
+    tmux_shim = load_bin / "tmux"
+    tmux_shim.write_text(f"#!/usr/bin/env bash\nexec {shlex.quote(real_tmux)} -S {shlex.quote(sock)} \"$@\"\n")
+    tmux_shim.chmod(0o755)
+    load_env = dict(env, PATH=f"{load_bin}:{env['PATH']}")
+    subprocess.check_call(["bash", str(root / "tmux_nexus.tmux")], env=load_env, timeout=5)
+
+    attached = subprocess.Popen(
+        [real_tmux, "-S", sock, "attach-session"],
+        stdin=slave, stdout=slave, stderr=slave, env=env, preexec_fn=setup,
+    )
+    wait_until(lambda: tmux("list-clients", "-F", "#{client_name}"), "client attach")
+
+    # 1. Global prompt search (Prefix+g) finds special-character lines across panes.
+    output.clear()
+    os.write(master, b"\x02g")
+    wait_until(lambda: b"history search:" in output, "history search prompt")
+    os.write(master, query.encode("utf-8") + b"\r")
+    wait_until(lambda: log_file.exists() and log_file.stat().st_size > 0, "global search fzf input")
+    matches = log_file.read_text()
+    assert pane_line in matches and other_line in matches, f"unexpected global matches: {matches!r}"
+    assert "noise line" not in matches, f"unfiltered noise in global matches: {matches!r}"
+    wait_until(
+        lambda: tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}") == "1"
+        or tmux("display-message", "-p", "-t", other, "#{pane_in_mode}") == "1",
+        "jump after global prompt search",
+    )
+    for target in (pane, other):
+        if tmux("display-message", "-p", "-t", target, "#{pane_in_mode}") == "1":
+            assert tmux("display-message", "-p", "-t", target, "#{copy_cursor_line}") in (pane_line, other_line)
+            tmux("send-keys", "-t", target, "-X", "cancel")
+    tmux("select-window", "-t", pane)
+
+    # 2. Pane-scoped prompt search (Prefix+/) restricts matches to the active pane.
+    log_file.unlink()
+    output.clear()
+    os.write(master, b"\x02/")
+    wait_until(lambda: b"pane history search:" in output, "pane history search prompt")
+    os.write(master, query.encode("utf-8") + b"\r")
+    wait_until(lambda: log_file.exists() and log_file.stat().st_size > 0, "pane search fzf input")
+    pane_matches = log_file.read_text()
+    assert pane_line in pane_matches and other_line not in pane_matches, f"unexpected pane matches: {pane_matches!r}"
+    wait_until(lambda: tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}") == "1", "jump after pane search")
+    assert tmux("display-message", "-p", "-t", pane, "#{copy_cursor_line}") == pane_line
+    tmux("send-keys", "-t", pane, "-X", "cancel")
+
+    # 3. Empty prompt submission and Escape cancel cleanly without invoking fzf.
+    for key, payload in [(b"g", b"\r"), (b"/", b"\r"), (b"g", b"\x1b")]:
+        if log_file.exists():
+            log_file.unlink()
+        output.clear()
+        os.write(master, b"\x02" + key)
+        wait_until(lambda: b"history search:" in output, "cancel prompt")
+        os.write(master, payload)
+        drain(0.25)
+        assert not log_file.exists(), f"cancel/empty submission ({key!r}, {payload!r}) unexpectedly ran search"
+        assert tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}") == "0"
+finally:
+    subprocess.run(
+        [real_tmux, "-S", sock, "kill-server"], env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+    )
+    if attached is not None:
+        attached.wait(timeout=5)
+    os.close(master)
+    os.close(slave)
+PY
+
 echo "tmux integration tests passed"

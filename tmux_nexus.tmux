@@ -5,10 +5,22 @@ CURRENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/utils.sh
 source "$CURRENT_DIR/scripts/utils.sh"
 
+tnx_tmux_dquote_escape() {
+    local value="$1"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    value="${value//\$/\\\$}"
+    value="${value//;/\\;}"
+    value="${value//\~/\\~}"
+    printf '%s' "$value"
+}
+
 search_command="$(tnx_shell_quote "$CURRENT_DIR/tnx") search"
 prompt_search_command="$search_command --query-option @tmux_nexus_last_query_#{client_pid} --require-query"
 pane_search_command="$search_command --scope pane"
 pane_prompt_search_command="$pane_search_command --query-option @tmux_nexus_last_query_#{client_pid} --require-query"
+prompt_search_template="set-option -gq @tmux_nexus_last_query_#{client_pid} \"%%%\"; run-shell -b \"$(tnx_tmux_dquote_escape "$prompt_search_command")\""
+pane_prompt_search_template="set-option -gq @tmux_nexus_last_query_#{client_pid} \"%%%\"; run-shell -b \"$(tnx_tmux_dquote_escape "$pane_prompt_search_command")\""
 motion_command="$(tnx_shell_quote "$CURRENT_DIR/scripts/motion-s.sh") #{client_pid} #{window_id} #{q:client_name}"
 motion2_command="$(tnx_shell_quote "$CURRENT_DIR/scripts/motion-s2.sh") #{client_pid} #{window_id} #{q:client_name}"
 manager_command="$(tnx_shell_quote "$CURRENT_DIR/tnx") manage"
@@ -38,8 +50,7 @@ prompt_query="${prompt_query:-${TNX_PROMPT_QUERY:-0}}"
 case "$prompt_query" in
     1|true|yes|on)
         tmux bind-key "$launch_key" command-prompt -F -p "history search:" -T search \
-            "set-option -gq @tmux_nexus_last_query_#{client_pid} \"%%%\"" \
-            \; run-shell -b "$prompt_search_command"
+            "$prompt_search_template"
         ;;
     *)
         tmux bind-key "$launch_key" run-shell -b "$search_command"
@@ -50,8 +61,7 @@ if [ -n "$pane_key" ]; then
     case "$prompt_query" in
         1|true|yes|on)
             tmux bind-key "$pane_key" command-prompt -F -p "pane history search:" -T search \
-                "set-option -gq @tmux_nexus_last_query_#{client_pid} \"%%%\"" \
-                \; run-shell -b "$pane_prompt_search_command"
+                "$pane_prompt_search_template"
             ;;
         *)
             tmux bind-key "$pane_key" run-shell -b "$pane_search_command"
