@@ -358,21 +358,32 @@ try:
 
     gate_started = tmp / "gate-started"
     gate_release = tmp / "gate-release"
+    second_done = tmp / "second-done"
+
+    def jumped_to(target_pane, expected_line):
+        state = tmux("display-message", "-p", "-t", target_pane, "#{pane_in_mode}\t#{copy_cursor_line}")
+        mode, _, line = state.partition("\t")
+        # Older tmux copy-mode text fallback can append search status on the row.
+        return mode == "1" and line.startswith(expected_line)
 
     for dir_name in ("plugin-%1", "plugin-#W", "plugin\nnewline"):
         install_dir = tmp / dir_name
         shutil.copytree(root / "scripts", install_dir / "scripts")
         shutil.copy2(root / "tmux_nexus.tmux", install_dir / "tmux_nexus.tmux")
         # Wrap the launcher so tests can pause the background search right after
-        # startup and switch panes before capture runs.
+        # startup and observe non-gated invocations completing deterministically.
         wrapper = install_dir / "tnx"
         wrapper.write_text(
             "#!/usr/bin/env bash\n"
             f"if [ \"$(tmux show-option -gqv @tnx_test_gate 2>/dev/null)\" = 1 ]; then\n"
             f"    : > {shlex.quote(str(gate_started))}\n"
             f"    while [ ! -e {shlex.quote(str(gate_release))} ]; do sleep 0.02; done\n"
+            f"    exec {shlex.quote(str(root / 'tnx'))} \"$@\"\n"
             "fi\n"
-            f"exec {shlex.quote(str(root / 'tnx'))} \"$@\"\n"
+            f"{shlex.quote(str(root / 'tnx'))} \"$@\"\n"
+            "status=$?\n"
+            f": > {shlex.quote(str(second_done))}\n"
+            "exit \"$status\"\n"
         )
         wrapper.chmod(0o755)
         subprocess.check_call(["bash", str(install_dir / "tmux_nexus.tmux")], env=load_env, timeout=5)
@@ -386,8 +397,7 @@ try:
         wait_until(lambda: b"history search:" in output, f"{dir_name!r} history search prompt")
         os.write(master, query.encode("utf-8") + b"\r")
         wait_until(
-            lambda: tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}\t#{copy_cursor_line}") == f"1\t{pane_line}"
-            or tmux("display-message", "-p", "-t", other, "#{pane_in_mode}\t#{copy_cursor_line}") == f"1\t{other_line}",
+            lambda: jumped_to(pane, pane_line) or jumped_to(other, other_line),
             f"{dir_name!r} jump after global prompt search",
         )
         # Read fake-fzf output only after the jump completes so writes have finished.
@@ -416,7 +426,7 @@ try:
         tmux("set-option", "-g", "@tnx_test_gate", "0")
         gate_release.write_text("go\n")
         wait_until(
-            lambda: tmux("display-message", "-p", "-t", other, "#{pane_in_mode}\t#{copy_cursor_line}") == f"1\t{other_line}",
+            lambda: jumped_to(other, other_line),
             f"{dir_name!r} jump back to originating pane %1",
         )
         pane_matches = log_file.read_text()
@@ -427,11 +437,11 @@ try:
         tmux("select-window", "-t", pane)
 
     # 3. Concurrent prompt submissions from the same client do not clobber each
-    #    other's query option: an empty second submission must leave the paused
-    #    first search's query intact.
+    #    other's query option: an empty second submission must finish cleanly
+    #    and leave the paused first search's query intact.
     if log_file.exists():
         log_file.unlink()
-    for marker in (gate_started, gate_release):
+    for marker in (gate_started, gate_release, second_done):
         if marker.exists():
             marker.unlink()
     tmux("set-option", "-g", "@tnx_test_gate", "1")
@@ -445,11 +455,10 @@ try:
     os.write(master, b"\x02g")
     wait_until(lambda: b"history search:" in output, "second concurrent prompt")
     os.write(master, b"\r")
-    drain(0.2)
+    wait_until(lambda: second_done.exists(), "second empty submission completed")
     gate_release.write_text("go\n")
     wait_until(
-        lambda: tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}\t#{copy_cursor_line}") == f"1\t{pane_line}"
-        or tmux("display-message", "-p", "-t", other, "#{pane_in_mode}\t#{copy_cursor_line}") == f"1\t{other_line}",
+        lambda: jumped_to(pane, pane_line) or jumped_to(other, other_line),
         "first concurrent search jump after empty second submission",
     )
     concurrent_matches = log_file.read_text()
@@ -461,7 +470,25 @@ try:
             tmux("send-keys", "-t", target, "-X", "cancel")
     tmux("select-window", "-t", pane)
 
-    # 4. Closing the originating pane while the pane-search prompt is open must
+    # 4. Startup/config failure still cleans up the per-submission query option.
+    if second_done.exists():
+        second_done.unlink()
+    tmux("set-option", "-g", "@tmux_nexus_case", "invalid_case_mode")
+    output.clear()
+    os.write(master, b"\x02g")
+    wait_until(lambda: b"history search:" in output, "config-error prompt")
+    os.write(master, b"secret-query\r")
+    wait_until(lambda: second_done.exists(), "config-error search exited")
+    wait_until(
+        lambda: "@tmux_nexus_last_query_" not in tmux("show-options", "-g"),
+        "config-error query option cleanup",
+    )
+    tmux("set-option", "-gu", "@tmux_nexus_case")
+    # Nonzero run-shell output opens tmux view-mode on the active pane; dismiss it.
+    if tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}") == "1":
+        tmux("send-keys", "-t", pane, "-X", "cancel")
+
+    # 5. Closing the originating pane while the pane-search prompt is open must
     #    end the search instead of falling back to another pane.
     ephemeral = tmux("new-window", "-P", "-F", "#{pane_id}", "sleep 60")
     if log_file.exists():
@@ -478,7 +505,7 @@ try:
     assert tmux("display-message", "-p", "-t", other, "#{pane_in_mode}") == "0"
     tmux("select-window", "-t", pane)
 
-    # 5. Empty prompt submission and Escape cancel cleanly without invoking fzf.
+    # 6. Empty prompt submission and Escape cancel cleanly without invoking fzf.
     for key, payload in [(b"g", b"\r"), (b"/", b"\r"), (b"g", b"\x1b")]:
         if log_file.exists():
             log_file.unlink()

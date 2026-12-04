@@ -36,7 +36,8 @@ esac
 
 # Read @tmux_nexus_bin inside run-shell instead of embedding the path in the
 # prompt template or using #{q:}, so '%1', '#W', quotes, and newlines stay intact.
-template="set-option -gq $query_option \"%%%\"; run-shell -b \"bin=\\\$(tmux show-option -gqv @tmux_nexus_bin) && exec \\\"\\\$bin\\\" search ${scope_args:+$scope_args }--query-option $query_option --require-query\""
+# Unset the per-submission option on EXIT so startup or config errors cannot leak it.
+template="set-option -gq $query_option \"%%%\"; run-shell -b \"trap 'tmux set-option -gu $query_option >/dev/null 2>&1 || :' EXIT; bin=\\\$(tmux show-option -gqv @tmux_nexus_bin) && \\\"\\\$bin\\\" search ${scope_args:+$scope_args }--query-option $query_option --require-query\""
 
 cmd=(tmux command-prompt)
 if [ -n "$target_client" ]; then
