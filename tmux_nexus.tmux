@@ -5,22 +5,10 @@ CURRENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/utils.sh
 source "$CURRENT_DIR/scripts/utils.sh"
 
-tnx_tmux_dquote_escape() {
-    local value="$1"
-    value="${value//\\/\\\\}"
-    value="${value//\"/\\\"}"
-    value="${value//\$/\\\$}"
-    value="${value//;/\\;}"
-    value="${value//\~/\\~}"
-    printf '%s' "$value"
-}
-
 search_command="$(tnx_shell_quote "$CURRENT_DIR/tnx") search"
-prompt_search_command="$search_command --query-option @tmux_nexus_last_query_#{client_pid} --require-query"
-pane_search_command="$search_command --scope pane"
-pane_prompt_search_command="$pane_search_command --query-option @tmux_nexus_last_query_#{client_pid} --require-query"
-prompt_search_template="set-option -gq @tmux_nexus_last_query_#{client_pid} \"%%%\"; run-shell -b \"$(tnx_tmux_dquote_escape "$prompt_search_command")\""
-pane_prompt_search_template="set-option -gq @tmux_nexus_last_query_#{client_pid} \"%%%\"; run-shell -b \"$(tnx_tmux_dquote_escape "$pane_prompt_search_command")\""
+pane_search_command="$search_command --scope pane --target #{pane_id}"
+prompt_search_template='set-option -gq @tmux_nexus_last_query_#{client_pid} "%%%"; run-shell -b "##{q:@tmux_nexus_bin} search --query-option @tmux_nexus_last_query_#{client_pid} --require-query"'
+pane_prompt_search_template='set-option -gq @tmux_nexus_last_query_#{client_pid} "%%%"; run-shell -b "##{q:@tmux_nexus_bin} search --scope pane --target ##{pane_id} --query-option @tmux_nexus_last_query_#{client_pid} --require-query"'
 motion_command="$(tnx_shell_quote "$CURRENT_DIR/scripts/motion-s.sh") #{client_pid} #{window_id} #{q:client_name}"
 motion2_command="$(tnx_shell_quote "$CURRENT_DIR/scripts/motion-s2.sh") #{client_pid} #{window_id} #{q:client_name}"
 manager_command="$(tnx_shell_quote "$CURRENT_DIR/tnx") manage"
@@ -49,6 +37,12 @@ prompt_query="${prompt_query:-${TNX_PROMPT_QUERY:-0}}"
 
 case "$prompt_query" in
     1|true|yes|on)
+        tnx_bin="$CURRENT_DIR/tnx"
+        # tmux treats a trailing unescaped ';' on a CLI argument as a command separator.
+        case "$tnx_bin" in
+            *';') tnx_bin="${tnx_bin%;}\\;" ;;
+        esac
+        tmux set-option -gq "@tmux_nexus_bin" "$tnx_bin"
         tmux bind-key "$launch_key" command-prompt -F -p "history search:" -T search \
             "$prompt_search_template"
         ;;

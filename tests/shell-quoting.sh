@@ -60,10 +60,11 @@ prompt_search_binding="$(printf '%s\n' "$prompt_bindings" |
     grep -E 'prefix[[:space:]]+Q[[:space:]].*command-prompt.*history search:')"
 pane_prompt_binding="$(printf '%s\n' "$prompt_bindings" |
     grep -E 'prefix[[:space:]]+W[[:space:]].*command-prompt.*pane history search:')"
+[ "$("$REAL_TMUX" -L "$SOCKET" show-option -gqv @tmux_nexus_bin)" = "$plugin/tnx" ]
 printf '%s\n' "$prompt_search_binding" | grep -Fq 'run-shell -b'
-printf '%s\n' "$prompt_search_binding" | grep -Fq -- '--query-option @tmux_nexus_last_query_#{client_pid} --require-query'
+printf '%s\n' "$prompt_search_binding" | grep -Fq '##{q:@tmux_nexus_bin} search --query-option @tmux_nexus_last_query_#{client_pid} --require-query'
 printf '%s\n' "$pane_prompt_binding" | grep -Fq 'run-shell -b'
-printf '%s\n' "$pane_prompt_binding" | grep -Fq -- '--scope pane --query-option @tmux_nexus_last_query_#{client_pid} --require-query'
+printf '%s\n' "$pane_prompt_binding" | grep -Fq -- '##{q:@tmux_nexus_bin} search --scope pane --target ##{pane_id} --query-option @tmux_nexus_last_query_#{client_pid} --require-query'
 
 "$REAL_TMUX" -L "$SOCKET" unbind-key F
 "$REAL_TMUX" -L "$SOCKET" set-option -g @tmux_nexus_manager_key ''

@@ -340,14 +340,15 @@ try:
     tmux("set-option", "-g", "@tmux_nexus_prompt_query", "1")
     tmux("set-option", "-g", "@tmux_nexus_pane_key", "/")
 
-    # Load tmux_nexus.tmux against the isolated server via a shim tmux in PATH.
+    # Load tmux_nexus.tmux from install paths containing '%1' and '#W' to verify
+    # neither command-prompt placeholder substitution nor format expansion
+    # rewrites the launcher path.
     load_bin = tmp / "load-bin"
     load_bin.mkdir()
     tmux_shim = load_bin / "tmux"
     tmux_shim.write_text(f"#!/usr/bin/env bash\nexec {shlex.quote(real_tmux)} -S {shlex.quote(sock)} \"$@\"\n")
     tmux_shim.chmod(0o755)
     load_env = dict(env, PATH=f"{load_bin}:{env['PATH']}")
-    subprocess.check_call(["bash", str(root / "tmux_nexus.tmux")], env=load_env, timeout=5)
 
     attached = subprocess.Popen(
         [real_tmux, "-S", sock, "attach-session"],
@@ -355,38 +356,75 @@ try:
     )
     wait_until(lambda: tmux("list-clients", "-F", "#{client_name}"), "client attach")
 
-    # 1. Global prompt search (Prefix+g) finds special-character lines across panes.
-    output.clear()
-    os.write(master, b"\x02g")
-    wait_until(lambda: b"history search:" in output, "history search prompt")
-    os.write(master, query.encode("utf-8") + b"\r")
-    wait_until(lambda: log_file.exists() and log_file.stat().st_size > 0, "global search fzf input")
-    matches = log_file.read_text()
-    assert pane_line in matches and other_line in matches, f"unexpected global matches: {matches!r}"
-    assert "noise line" not in matches, f"unfiltered noise in global matches: {matches!r}"
-    wait_until(
-        lambda: tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}") == "1"
-        or tmux("display-message", "-p", "-t", other, "#{pane_in_mode}") == "1",
-        "jump after global prompt search",
-    )
-    for target in (pane, other):
-        if tmux("display-message", "-p", "-t", target, "#{pane_in_mode}") == "1":
-            assert tmux("display-message", "-p", "-t", target, "#{copy_cursor_line}") in (pane_line, other_line)
-            tmux("send-keys", "-t", target, "-X", "cancel")
-    tmux("select-window", "-t", pane)
+    gate_started = tmp / "gate-started"
+    gate_release = tmp / "gate-release"
 
-    # 2. Pane-scoped prompt search (Prefix+/) restricts matches to the active pane.
-    log_file.unlink()
-    output.clear()
-    os.write(master, b"\x02/")
-    wait_until(lambda: b"pane history search:" in output, "pane history search prompt")
-    os.write(master, query.encode("utf-8") + b"\r")
-    wait_until(lambda: log_file.exists() and log_file.stat().st_size > 0, "pane search fzf input")
-    pane_matches = log_file.read_text()
-    assert pane_line in pane_matches and other_line not in pane_matches, f"unexpected pane matches: {pane_matches!r}"
-    wait_until(lambda: tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}") == "1", "jump after pane search")
-    assert tmux("display-message", "-p", "-t", pane, "#{copy_cursor_line}") == pane_line
-    tmux("send-keys", "-t", pane, "-X", "cancel")
+    for dir_name in ("plugin-%1", "plugin-#W"):
+        install_dir = tmp / dir_name
+        shutil.copytree(root / "scripts", install_dir / "scripts")
+        shutil.copy2(root / "tmux_nexus.tmux", install_dir / "tmux_nexus.tmux")
+        # Wrap the launcher so tests can pause the background search right after
+        # startup and switch panes before capture runs.
+        wrapper = install_dir / "tnx"
+        wrapper.write_text(
+            "#!/usr/bin/env bash\n"
+            f"if [ \"$(tmux show-option -gqv @tnx_test_gate 2>/dev/null)\" = 1 ]; then\n"
+            f"    : > {shlex.quote(str(gate_started))}\n"
+            f"    while [ ! -e {shlex.quote(str(gate_release))} ]; do sleep 0.02; done\n"
+            "fi\n"
+            f"exec {shlex.quote(str(root / 'tnx'))} \"$@\"\n"
+        )
+        wrapper.chmod(0o755)
+        subprocess.check_call(["bash", str(install_dir / "tmux_nexus.tmux")], env=load_env, timeout=5)
+
+        # 1. Global prompt search (Prefix+g) finds special-character lines across panes.
+        if log_file.exists():
+            log_file.unlink()
+        tmux("select-window", "-t", pane)
+        output.clear()
+        os.write(master, b"\x02g")
+        wait_until(lambda: b"history search:" in output, f"{dir_name} history search prompt")
+        os.write(master, query.encode("utf-8") + b"\r")
+        wait_until(
+            lambda: tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}\t#{copy_cursor_line}") == f"1\t{pane_line}"
+            or tmux("display-message", "-p", "-t", other, "#{pane_in_mode}\t#{copy_cursor_line}") == f"1\t{other_line}",
+            f"{dir_name} jump after global prompt search",
+        )
+        # Read fake-fzf output only after the jump completes so writes have finished.
+        matches = log_file.read_text()
+        assert pane_line in matches and other_line in matches, f"{dir_name} unexpected global matches: {matches!r}"
+        assert "noise line" not in matches, f"{dir_name} unfiltered noise in global matches: {matches!r}"
+        for target in (pane, other):
+            if tmux("display-message", "-p", "-t", target, "#{pane_in_mode}") == "1":
+                tmux("send-keys", "-t", target, "-X", "cancel")
+
+        # 2. Pane-scoped prompt search (Prefix+/) from pane %1 stays targeted on %1
+        #    even when switching to %0 before the background search runs.
+        assert other == "%1", f"expected second pane id to be %1, got {other}"
+        log_file.unlink()
+        for marker in (gate_started, gate_release):
+            if marker.exists():
+                marker.unlink()
+        tmux("select-window", "-t", other)
+        tmux("set-option", "-g", "@tnx_test_gate", "1")
+        output.clear()
+        os.write(master, b"\x02/")
+        wait_until(lambda: b"pane history search:" in output, f"{dir_name} pane history search prompt")
+        os.write(master, query.encode("utf-8") + b"\r")
+        wait_until(lambda: gate_started.exists(), f"{dir_name} background pane search start")
+        tmux("select-window", "-t", pane)
+        tmux("set-option", "-g", "@tnx_test_gate", "0")
+        gate_release.write_text("go\n")
+        wait_until(
+            lambda: tmux("display-message", "-p", "-t", other, "#{pane_in_mode}\t#{copy_cursor_line}") == f"1\t{other_line}",
+            f"{dir_name} jump back to originating pane %1",
+        )
+        pane_matches = log_file.read_text()
+        assert other_line in pane_matches and pane_line not in pane_matches, (
+            f"{dir_name} pane search drifted to active pane: {pane_matches!r}"
+        )
+        tmux("send-keys", "-t", other, "-X", "cancel")
+        tmux("select-window", "-t", pane)
 
     # 3. Empty prompt submission and Escape cancel cleanly without invoking fzf.
     for key, payload in [(b"g", b"\r"), (b"/", b"\r"), (b"g", b"\x1b")]:
