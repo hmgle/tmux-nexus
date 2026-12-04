@@ -23,5 +23,10 @@ if [ -z "$first" ] || [ -z "$second" ]; then
     exit 0
 fi
 
-tmux set-option -gq "$query_option" "$first$second"
+combined="$first$second"
+# tmux treats a trailing unescaped ';' on a CLI argument as a command separator.
+case "$combined" in
+    *';') combined="${combined%;}\\;" ;;
+esac
+tmux set-option -gq "$query_option" "$combined"
 "$CURRENT_DIR/scripts/motion-run.sh" s2 "$client_pid" "$target_window" "$target_client"

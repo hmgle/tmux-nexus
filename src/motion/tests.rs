@@ -7,7 +7,9 @@ use super::{
     popup_command,
     rendering::{expand_tabs, string_width, true_position, visual_slice},
     terminal::read_key,
-    tmux_tab_mode_from_version, HintTarget, Match, MotionArgs, MotionKind, Pane, TabMode,
+    tmux_tab_mode_from_version,
+    window::escape_tmux_arg,
+    HintTarget, Match, MotionArgs, MotionKind, Pane, TabMode,
 };
 use crate::{tmux, types::CaseMode};
 use std::{
@@ -522,6 +524,16 @@ fn popup_command_targets_originating_client() {
     assert!(shell_command.contains("--snapshot '/tmp/motion snapshot.json'"));
     assert!(shell_command.contains("--case sensitive"));
     assert!(shell_command.contains("--smartsign"));
+}
+
+#[test]
+fn escape_tmux_arg_only_escapes_trailing_semicolon() {
+    assert_eq!(escape_tmux_arg(";"), "\\;");
+    assert_eq!(escape_tmux_arg("a;"), "a\\;");
+    assert_eq!(escape_tmux_arg(";;"), ";\\;");
+    assert_eq!(escape_tmux_arg("\\;"), "\\\\;");
+    assert_eq!(escape_tmux_arg(";a"), ";a");
+    assert_eq!(escape_tmux_arg("~"), "~");
 }
 
 #[test]

@@ -54,7 +54,7 @@ pub struct MotionArgs {
     pub kind: MotionKind,
     #[arg(value_name = "PATTERN")]
     pub pattern: Option<String>,
-    #[arg(short = 'q', long = "query")]
+    #[arg(short = 'q', long = "query", allow_hyphen_values = true)]
     pub query: Option<String>,
     #[arg(long = "query-option", hide = true)]
     pub query_option: Option<String>,

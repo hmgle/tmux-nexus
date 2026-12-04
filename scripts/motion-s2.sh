@@ -15,5 +15,5 @@ second_command="$(tnx_shell_quote "$CURRENT_DIR/scripts/motion-s2-second.sh") $(
 [ -z "$target_client" ] || second_command="$second_command $(tnx_shell_quote "$target_client")"
 
 tmux command-prompt -1F -p "motion 1/2:" \
-    "set-option -gq $query_option '%%%'" \
+    "set-option -gq $query_option \"%%%\"" \
     \; run-shell "$second_command"

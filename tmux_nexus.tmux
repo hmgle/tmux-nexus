@@ -38,7 +38,7 @@ prompt_query="${prompt_query:-${TNX_PROMPT_QUERY:-0}}"
 case "$prompt_query" in
     1|true|yes|on)
         tmux bind-key "$launch_key" command-prompt -F -p "history search:" -T search \
-            "set-option -gq @tmux_nexus_last_query_#{client_pid} '%%%'" \
+            "set-option -gq @tmux_nexus_last_query_#{client_pid} \"%%%\"" \
             \; run-shell -b "$prompt_search_command"
         ;;
     *)
@@ -50,7 +50,7 @@ if [ -n "$pane_key" ]; then
     case "$prompt_query" in
         1|true|yes|on)
             tmux bind-key "$pane_key" command-prompt -F -p "pane history search:" -T search \
-                "set-option -gq @tmux_nexus_last_query_#{client_pid} '%%%'" \
+                "set-option -gq @tmux_nexus_last_query_#{client_pid} \"%%%\"" \
                 \; run-shell -b "$pane_prompt_search_command"
             ;;
         *)

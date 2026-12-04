@@ -25,7 +25,14 @@ fi
 submit_command="$(tnx_shell_quote "$CURRENT_DIR/scripts/motion-s2-submit.sh") $(tnx_shell_quote "$client_pid") $(tnx_shell_quote "$target_window")"
 [ -z "$target_client" ] || submit_command="$submit_command $(tnx_shell_quote "$target_client")"
 
+# Avoid comma prompt-splitting and trailing-semicolon tmux command splitting.
+case "$first" in
+    ,) prompt="motion 2/2:" ;;
+    ';') prompt='motion 2/2: \;' ;;
+    *) prompt="motion 2/2: $first" ;;
+esac
+
 # Leave the client command queue free to send keys to the hint window.
-tmux command-prompt -1F -p "motion 2/2: $first" \
-    "set-option -gq $second_option '%%%'" \
+tmux command-prompt -1F -p "$prompt" \
+    "set-option -gq $second_option \"%%%\"" \
     \; run-shell -b "$submit_command"

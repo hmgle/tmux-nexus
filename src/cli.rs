@@ -44,7 +44,7 @@ enum Command {
 struct SearchArgs {
     #[arg(value_name = "QUERY")]
     positional_query: Option<String>,
-    #[arg(short = 'q', long = "query")]
+    #[arg(short = 'q', long = "query", allow_hyphen_values = true)]
     query: Option<String>,
     #[arg(short = 's', long = "scope", value_enum)]
     scope: Option<Scope>,
@@ -456,4 +456,33 @@ fn clipboard_status() -> String {
         }
     }
     "tmux buffer only".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{App, Command};
+
+    #[test]
+    fn motion_query_accepts_hyphen_and_symbol_values() {
+        for value in ["~", "-", "--", "-h", "-q", ";", " "] {
+            let app = App::try_parse_from(["tnx", "motion", "s2", "--query", value])
+                .unwrap_or_else(|err| panic!("failed to parse motion --query {value:?}: {err}"));
+            let Command::Motion(args) = app.command else {
+                panic!("expected motion subcommand");
+            };
+            assert_eq!(args.query.as_deref(), Some(value));
+        }
+    }
+
+    #[test]
+    fn search_query_accepts_hyphen_values() {
+        let app = App::try_parse_from(["tnx", "search", "--query", "--foo"])
+            .expect("search --query should accept leading hyphen");
+        let Command::Search(args) = app.command else {
+            panic!("expected search subcommand");
+        };
+        assert_eq!(args.query.as_deref(), Some("--foo"));
+    }
 }
