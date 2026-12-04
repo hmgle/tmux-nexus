@@ -227,6 +227,58 @@ def check_motion():
                 assert tmux("list-windows", "-F", "#{window_id}") == window, "idle fixture overlay leaked"
                 assert tmux("show-option", "-gqv", "@tnx_test_layout_changed") == "0", "idle fixture layout changed"
                 print(f"motion ({backend}): idle zoomed bottom-row content, {choice}: passed")
+
+            # Special characters that tmux command-prompt (%%%), CLI argument
+            # parsing (trailing ';', hyphens), or whitespace trimming can mangle.
+            special_single = ["~", '"', "'", "$", "\\", ";", " ", "-"]
+            special_pairs = ["~a", "a~", "~~", "a;", ";;", "\\;", ",a", "--", "-h", " a", "a "]
+            line_single = "".join(special_single)
+            line_pairs = "Z".join(special_pairs) + "Z"
+            special_file = tmp / "special.txt"
+            special_file.write_text(f"{line_single}\n{line_single}\n{line_pairs}\n{line_pairs}\n")
+            tmux(
+                "respawn-pane", "-k", "-t", pane,
+                f"cat {shlex.quote(str(special_file))}; exec sleep 60",
+            )
+            wait_until(lambda: line_pairs in grid(), "special-character motion fixture")
+            for key, queries in [(b"s", special_single), (b"S", special_pairs)]:
+                for query in queries:
+                    wait_until(
+                        lambda: tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}") == "0"
+                        and tmux("display-message", "-p", "#{window_id}") == window
+                        and not list(tmp.glob("tnx_motion.*.json")),
+                        f"clean state before {query!r}",
+                    )
+                    terminal_output.clear()
+                    os.write(master, b"\x02" + key)
+                    prompt = b"motion:" if key == b"s" else b"motion 1/2:"
+                    wait_until(lambda: prompt in terminal_output, f"prompt for {query!r}")
+                    for index, character in enumerate(query):
+                        terminal_output.clear()
+                        os.write(master, character.encode("utf-8"))
+                        if index + 1 < len(query):
+                            wait_until(
+                                lambda: b"motion 2/2:" in terminal_output,
+                                f"second prompt for {query!r}",
+                            )
+                    wait_until(
+                        lambda: re.search(rb"\x1b\[(?:[0-9]+;)*31m", terminal_output),
+                        f"hint labels for {query!r}",
+                    )
+                    os.write(master, b"a")
+                    wait_until(
+                        lambda: tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}") == "1",
+                        f"copy mode after selecting {query!r}",
+                    )
+                    x, y = map(
+                        int,
+                        tmux("display-message", "-p", "-t", pane, "#{copy_cursor_x},#{copy_cursor_y}").split(","),
+                    )
+                    rows = grid().split("\n")
+                    landed = rows[y][x:x + len(query)]
+                    assert landed == query, f"query {query!r} landed on {landed!r} at ({x},{y})"
+                    tmux("send-keys", "-t", pane, "-X", "cancel")
+            print(f"motion ({backend}): special characters (s & s2): passed")
         finally:
             subprocess.run(
                 ["tmux", "-S", socket, "kill-server"], env=env,

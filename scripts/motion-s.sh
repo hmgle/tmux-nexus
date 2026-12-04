@@ -16,5 +16,5 @@ run_command="$(tnx_shell_quote "$CURRENT_DIR/scripts/motion-run.sh") s $(tnx_she
 
 # Leave the client command queue free to send keys to the hint window.
 tmux command-prompt -1F -p "motion:" \
-    "set-option -gq $query_option '%%%'" \
+    "set-option -gq $query_option \"%%%\"" \
     \; run-shell -b "$run_command"

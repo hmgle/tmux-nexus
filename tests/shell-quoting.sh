@@ -54,6 +54,17 @@ pane_env_binding="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix |
     grep -E 'prefix[[:space:]]+P[[:space:]].*tnx search --scope pane')"
 printf '%s\n' "$pane_env_binding" | grep -Fq 'plugin\\ space'
 
+TNX_PROMPT_QUERY=1 TNX_LAUNCH_KEY=Q TNX_PANE_KEY=W bash "$plugin/tmux_nexus.tmux"
+prompt_bindings="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix)"
+prompt_search_binding="$(printf '%s\n' "$prompt_bindings" |
+    grep -E 'prefix[[:space:]]+Q[[:space:]].*run-shell.*@tmux_nexus_prompt_script')"
+pane_prompt_binding="$(printf '%s\n' "$prompt_bindings" |
+    grep -E 'prefix[[:space:]]+W[[:space:]].*run-shell.*@tmux_nexus_prompt_script')"
+[ "$("$REAL_TMUX" -L "$SOCKET" show-option -gqv @tmux_nexus_bin)" = "$plugin/tnx" ]
+[ "$("$REAL_TMUX" -L "$SOCKET" show-option -gqv @tmux_nexus_prompt_script)" = "$plugin/scripts/search-prompt.sh" ]
+printf '%s\n' "$prompt_search_binding" | grep -Fq 'all #{client_pid}'
+printf '%s\n' "$pane_prompt_binding" | grep -Fq 'pane #{client_pid} #{pane_id}'
+
 "$REAL_TMUX" -L "$SOCKET" unbind-key F
 "$REAL_TMUX" -L "$SOCKET" set-option -g @tmux_nexus_manager_key ''
 bash "$plugin/tmux_nexus.tmux"

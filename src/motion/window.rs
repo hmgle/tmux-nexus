@@ -289,7 +289,7 @@ pub(super) fn run(
             snapshot_path,
         )
         .into_iter()
-        .map(OsString::from),
+        .map(|arg| escape_tmux_arg(&arg)),
     );
     spawn.extend(["--ready-title".into(), title.clone().into()]);
     spawn.extend(["--ready-file".into(), ready.path().as_os_str().to_owned()]);
@@ -346,4 +346,14 @@ pub(super) fn run(
 
 fn strings(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
+}
+
+pub(super) fn escape_tmux_arg(arg: &str) -> OsString {
+    // tmux treats a trailing unescaped ';' on a CLI argument as a command
+    // separator and strips one '\' before a trailing ';'.
+    if let Some(prefix) = arg.strip_suffix(';') {
+        format!("{prefix}\\;").into()
+    } else {
+        arg.into()
+    }
 }

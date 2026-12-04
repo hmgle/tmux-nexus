@@ -282,7 +282,14 @@ pub fn display_message(message: &str) {
 }
 
 pub fn show_option(name: &str) -> Option<String> {
-    try_stdout(["show-option", "-gqv", name]).filter(|value| !value.is_empty())
+    stdout(["show-option", "-gqv", name])
+        .ok()
+        .and_then(|value| parse_show_option_output(&value))
+}
+
+fn parse_show_option_output(output: &str) -> Option<String> {
+    let value = output.trim_end_matches(['\r', '\n']);
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 pub fn show_options(prefix: &str) -> Result<Vec<(String, String)>> {
@@ -345,7 +352,7 @@ pub fn write_to_command(program: &str, args: &[&str], input: &str) -> Result<()>
 
 #[cfg(test)]
 mod tests {
-    use super::parse_show_option_line;
+    use super::{parse_show_option_line, parse_show_option_output};
 
     #[test]
     fn parses_unquoted_tmux_option() {
@@ -361,5 +368,14 @@ mod tests {
             parse_show_option_line("@tmux_nexus_fzf_options \"--height 80%\""),
             Some(("@tmux_nexus_fzf_options".into(), "--height 80%".into()))
         );
+    }
+
+    #[test]
+    fn show_option_output_preserves_spaces() {
+        assert_eq!(parse_show_option_output(" \n"), Some(" ".into()));
+        assert_eq!(parse_show_option_output("a \n"), Some("a ".into()));
+        assert_eq!(parse_show_option_output("~\n"), Some("~".into()));
+        assert_eq!(parse_show_option_output("\n"), None);
+        assert_eq!(parse_show_option_output(""), None);
     }
 }
