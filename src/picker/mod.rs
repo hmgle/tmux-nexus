@@ -264,7 +264,7 @@ impl PickerSession {
             }
 
             // Wait for input (short poll when async items or preview are in flight).
-            if !self.parser.has_buffered() {
+            if !self.parser.has_ready_bytes() {
                 let timeout = if async_rx.is_some() || preview.is_in_flight() {
                     8
                 } else {
@@ -511,7 +511,7 @@ impl PickerSession {
                 dirty = false;
             }
 
-            if !self.parser.has_buffered() {
+            if !self.parser.has_ready_bytes() {
                 if !self.term.poll_readable(100)? {
                     continue;
                 }
@@ -596,7 +596,7 @@ impl PickerSession {
                 self.term.write_frame(&self.frame_buf, None)?;
                 dirty = false;
             }
-            if !self.parser.has_buffered() {
+            if !self.parser.has_ready_bytes() {
                 if !self.term.poll_readable(100)? {
                     continue;
                 }

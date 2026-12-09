@@ -204,11 +204,33 @@ with tempfile.TemporaryDirectory(prefix="tnx-manager-ui-") as directory:
             assert tmux("display-message", "-p", "#{pane_id}") == origin
             drain(0.02)
 
-        # Enter must activate the same pane that the preview displays.
+        # Fragmented CSI (ESC [ followed later by B) and fragmented UTF-8 must NOT
+        # exit the picker as Esc or corrupt characters.
         done.unlink(missing_ok=True)
         output.clear()
         os.write(master, b"\x02f")
-        wait(lambda: b"PREVIEW_MANAGER_TARGET" in output, "preview before selection")
+        wait(lambda: b"PREVIEW_MANAGER_TARGET" in output, "preview before fragmented input")
+        # Split Down arrow across two writes with an 80 ms gap (> 50 ms seq wait).
+        os.write(master, b"\x1b[")
+        time.sleep(0.08)
+        os.write(master, b"B")
+        drain(0.05)
+        # Split Up arrow to return to the target row, proving the picker stayed open.
+        os.write(master, b"\x1b")
+        time.sleep(0.005)
+        os.write(master, b"[A")
+        drain(0.05)
+        # Split 3-byte UTF-8 ('中') across writes, verify it appears in the query, then clear.
+        utf8_bytes = "中".encode("utf-8")
+        output.clear()
+        os.write(master, utf8_bytes[:1])
+        time.sleep(0.02)
+        os.write(master, utf8_bytes[1:2])
+        time.sleep(0.02)
+        os.write(master, utf8_bytes[2:])
+        wait(lambda: utf8_bytes in output, "fragmented utf-8 character in prompt")
+        os.write(master, b"\x15")  # Ctrl-U clears query
+        wait(lambda: b"PREVIEW_MANAGER_TARGET" in output, "preview restored after clear")
         os.write(master, b"\r")
         wait_closed(target)
         assert tmux("display-message", "-p", "#{pane_id}") == target
