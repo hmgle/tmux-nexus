@@ -375,5 +375,11 @@ with tempfile.TemporaryDirectory(prefix="tnx-manager-ui-") as directory:
             stderr=subprocess.DEVNULL,
             timeout=5,
         )
+        os.close(master)
+        os.close(slave)
         if attached:
-            attached.wait(timeout=5)
+            try:
+                attached.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                attached.terminate()
+                attached.wait(timeout=5)
