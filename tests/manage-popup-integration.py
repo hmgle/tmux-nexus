@@ -246,6 +246,14 @@ with tempfile.TemporaryDirectory(prefix="tnx-manager-ui-") as directory:
         time.sleep(0.005)
         os.write(master, b"[A")
         drain(0.05)
+        # Ctrl-j (0x0a) and Ctrl-k (0x0b) must move selection down/up, never act as Enter.
+        os.write(master, b"\x0a")
+        drain(0.05)
+        os.write(master, b"\x0b")
+        drain(0.05)
+        assert tmux("display-message", "-p", "#{pane_id}") != target, (
+            "Ctrl-j unexpectedly accepted selection"
+        )
         # Split 3-byte UTF-8 ('中') across writes, verify it appears in the query, then clear.
         utf8_bytes = "中".encode("utf-8")
         output.clear()

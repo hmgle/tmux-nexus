@@ -161,7 +161,7 @@ impl InputParser {
         let b = self.buf[0];
         match b {
             0x1b => self.parse_escape(flush_lone_esc),
-            b'\r' | b'\n' => {
+            b'\r' => {
                 self.buf.remove(0);
                 ParseStep::Event(KeyEvent::Enter)
             }
@@ -398,8 +398,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            InputParser::parse_slice(b"\x19\x13\x10\x1f\x1bj\x1b"),
+            InputParser::parse_slice(b"\x0a\x0b\x0d\x19\x13\x10\x1f\x1bj\x1b"),
             vec![
+                KeyEvent::Ctrl('j'),
+                KeyEvent::Ctrl('k'),
+                KeyEvent::Enter,
                 KeyEvent::Ctrl('y'),
                 KeyEvent::Ctrl('s'),
                 KeyEvent::Ctrl('p'),

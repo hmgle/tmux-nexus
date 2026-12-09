@@ -25,6 +25,7 @@ pub struct TerminalGuard {
     original: Option<libc::termios>,
     prev_sigwinch: Option<libc::sigaction>,
     active: bool,
+    screen_entered: bool,
 }
 
 impl TerminalGuard {
@@ -47,15 +48,14 @@ impl TerminalGuard {
         let prev_sigwinch = install_sigwinch();
         RESIZED.store(false, Ordering::Relaxed);
 
-        let mut guard = Self {
+        Ok(Self {
             in_fd,
             out_fd,
             original,
             prev_sigwinch,
             active: true,
-        };
-        guard.write_raw(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?25l\x1b[2J")?;
-        Ok(guard)
+            screen_entered: false,
+        })
     }
 
     pub fn size(&self) -> TermSize {
@@ -111,7 +111,13 @@ impl TerminalGuard {
 
     pub fn write_frame(&mut self, frame: &str, cursor_pos: Option<(usize, usize)>) -> Result<()> {
         let mut out = io::stdout().lock();
-        out.write_all(b"\x1b[?2026h\x1b[?25l")?;
+        out.write_all(b"\x1b[?2026h")?;
+        if !self.screen_entered {
+            out.write_all(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?25l\x1b[2J")?;
+            self.screen_entered = true;
+        } else {
+            out.write_all(b"\x1b[?25l")?;
+        }
         out.write_all(frame.as_bytes())?;
         if let Some((row, col)) = cursor_pos {
             let mut cursor = String::with_capacity(24);
@@ -135,7 +141,10 @@ impl TerminalGuard {
             return;
         }
         self.active = false;
-        let _ = self.write_raw(b"\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
+        if self.screen_entered {
+            let _ = self.write_raw(b"\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
+            self.screen_entered = false;
+        }
         if let Some(orig) = self.original.take() {
             let _ = set_termios(self.in_fd, &orig);
         }
