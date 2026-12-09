@@ -373,7 +373,7 @@ bind directly to `display-popup -E` against the compiled binary:
 ```tmux
 bind-key f set-option -gqF @tnx_origin_pane '#{pane_id}' \; \
   display-popup -E -w 86% -h 58% \
-  ~/.tmux/plugins/tmux-nexus/target/release/tnx manage pane switch --in-popup
+  "$HOME/.tmux/plugins/tmux-nexus/target/release/tnx" manage pane switch --in-popup
 ```
 
 Manager pickers default to equal widths for the list and preview (50% / 50%).

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-09
+
+### Fixed
+- `Ctrl-j` (`0x0a`) now moves the picker selection down instead of being treated
+  as `Enter`; only carriage return (`0x0d`) accepts the current selection.
+- Batched alternate-screen and mouse-mode initialization into the first
+  synchronized frame (`\x1b[?2026h ... \x1b[?2026l`) to avoid flushing a blank
+  intermediate popup frame over high-latency connections.
+- Updated direct `display-popup -E` binding examples in `README.md` to use
+  `"$HOME/..."` instead of `~/` since multi-argument `display-popup` executes
+  the binary directly without shell tilde expansion.
+
+### Validation
+- Added unit and attached-PTY regression tests verifying `Ctrl-j` / `Ctrl-k`
+  navigation and ensuring `Ctrl-j` never accepts a selection.
+
 ## [0.10.0] - 2026-12-09
 
 ### Added
