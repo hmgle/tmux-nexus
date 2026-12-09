@@ -4,8 +4,9 @@
 
 A unified tmux search, motion, and workspace manager. Search visible text and
 scrollback across panes, jump with on-screen motion hints, and manage sessions,
-windows, panes, buffers, processes, commands, and key bindings from fast fzf
-pickers.
+windows, panes, buffers, processes, commands, and key bindings from a built-in
+Rust TUI picker running directly inside tmux popups — with **zero dependency on
+`fzf`**.
 
 The `tnx` Rust backend handles capture, indexing, search, preview, actions,
 motion, and workspace management. The repository-level `tnx` launcher selects
@@ -13,12 +14,11 @@ a local build or installs a checksum-verified release binary when needed.
 
 ## Requirements
 
-- `tmux` 3.3+ and `fzf` 0.60.3+ for native manager popups.
+- `tmux` 3.3+ (uses `display-popup -E` directly; no `fzf` or `fzf-tmux` needed).
 - `curl` or `wget` to download the prebuilt backend (only on first run). No Rust
   toolchain is required to use the plugin; install one only to build from source.
-- Optional: `fzf-tmux` for history-search popup rendering, `rg` for user
-  workflows, and one clipboard helper (`pbcopy`, `wl-copy`, `xclip`, `xsel`,
-  or `clip.exe`).
+- Optional: `rg` for user workflows, and one clipboard helper (`pbcopy`,
+  `wl-copy`, `xclip`, `xsel`, or `clip.exe`).
 - Optional manager integrations: `copyq` for system clipboard history and
   `pstree` for process trees. Without CopyQ, the manager uses tmux buffers.
 
@@ -111,16 +111,21 @@ binding calls the same launcher internally.
 ./tnx doctor                # dependency/config diagnostics
 ```
 
-Inside fzf:
+Inside the native picker:
 
-| Key      | Action                                 |
-| -------- | -------------------------------------- |
-| `Enter`  | Run the configured default action      |
-| `TAB`    | Multi-select results                   |
-| `Ctrl-y` | Copy selected result text              |
-| `Ctrl-s` | Send selected text to the current pane |
-| `Ctrl-p` | Print selected text to stdout          |
-| `ESC`    | Cancel                                 |
+| Key | Action |
+| --- | --- |
+| `Enter` | Run the configured default action / confirm selection |
+| `TAB` / `Shift-TAB` | Multi-select toggle (when multi-select is enabled) |
+| `Up`/`Down`, `Ctrl-k`/`Ctrl-j`, `Ctrl-p`/`Ctrl-n` | Move selection (`PageUp`/`PageDown` to jump) |
+| `Ctrl-/` or `Alt-p` | Toggle preview pane |
+| `Ctrl-d`/`Ctrl-u`, `Alt-j`/`Alt-k`, `Shift-Up`/`Shift-Down` | Scroll preview pane (mouse wheel also works) |
+| `Ctrl-y` | Copy selected history result text |
+| `Ctrl-s` | Send selected history text to the originating pane |
+| `Ctrl-p` | Print selected history text to stdout |
+| `ESC` / `Ctrl-c` / `Ctrl-g` | Cancel |
+
+Fuzzy queries support `nucleo-matcher` syntax (multi-term AND, `'exact`, `^prefix`, `suffix$`, `!negate`, smart case, and Unicode).
 
 Motion mode:
 
@@ -166,7 +171,8 @@ set -g @tmux_nexus_motion_key "s"
 set -g @tmux_nexus_motion2_key "S"
 set -g @tmux_nexus_motion_hints "asdghklqwertyuiopzxcvbnmfj;"
 set -g @tmux_nexus_manager_key "F"
-set -g @tmux_nexus_manager_fzf_options "--tmux=center,62%,38%"
+set -g @tmux_nexus_manager_popup_width "86%"
+set -g @tmux_nexus_manager_popup_height "58%"
 set -g @tmux_nexus_manager_confirm "1"
 ```
 
@@ -192,7 +198,9 @@ Supported values:
 | `preview` / `TNX_PREVIEW`                                       | `1`                           | `1` or `0`                                              |
 | `prompt_query` / `TNX_PROMPT_QUERY`                             | `0`                           | `1` asks for a query before capturing panes             |
 | `default_action` / `TNX_DEFAULT_ACTION`                         | `jump`                        | `jump`, `copy`, `send`, `print`                         |
-| `fzf_options` / `TNX_FZF_OPTIONS`                               | empty                         | extra fzf arguments                                     |
+| `popup_width` / `TNX_POPUP_WIDTH`                               | `80%`                         | search popup width (cells or `%`)                       |
+| `popup_height` / `TNX_POPUP_HEIGHT`                             | `60%`                         | search popup height (cells or `%`)                      |
+| `preview_width` / `TNX_PREVIEW_WIDTH`                           | `55`                          | right preview width percentage (`1`–`99`)               |
 | `motion_key` / `TNX_MOTION_KEY`                                 | `s`                           | tmux prefix binding for 1-character visible-pane motion |
 | `motion2_key` / `TNX_MOTION2_KEY`                               | empty                         | tmux prefix binding for 2-character visible-pane motion |
 | `motion_hints` / `TNX_MOTION_HINTS`                             | `asdghklqwertyuiopzxcvbnmfj;` | characters used for motion hints                        |
@@ -212,21 +220,17 @@ Manager settings use `@tmux_nexus_manager_*` tmux options or
 | --- | --- | --- |
 | `key` | `F` | tmux prefix binding; set it to an empty value to disable |
 | `order` | `history|copy-mode|session|window|pane|command|keybinding|clipboard|process` | category order and visibility |
-| `fzf_options` | `--tmux=center,62%,38%` | native fzf popup and picker options |
+| `popup_width`, `popup_height` | `86%`, `58%` | manager popup width and height (cells or `%`) |
 | `preview`, `preview_follow` | `1`, `1` | preview visibility and follow mode |
 | `preview_width` | `50%` | right preview width, 1–99%; list uses the remaining width |
-| `confirm` | `1` | confirm destructive actions |
+| `confirm` | `1` | confirm destructive actions inside the popup |
 | `switch_current` | `0` | include the current object in switch lists |
 | `session_format`, `window_format`, `pane_format` | tmux-aware defaults | custom list formats |
 | `pane_remote` | `auto` | append an OSC 7 remote context to pane rows: `auto`, `always`, or `off` |
 | `window_filter` | empty | tmux `list-windows -f` filter |
-| `menu` | empty | legacy-compatible label/command pairs |
+| `menu` | empty | label/command pairs |
 | `menu_popup` | `0` | run menu commands in a popup |
 | `menu_popup_width`, `menu_popup_height` | `50%`, `50%` | menu popup size |
-
-For migration, the manager also reads the corresponding `TMUX_FZF_*`
-variables when no new setting is present. The precedence is `TNX_MANAGER_*`,
-tmux option, legacy `TMUX_FZF_*`, then the default.
 
 ### Remote pane directories over SSH
 
@@ -235,7 +239,7 @@ the pane through OSC 7. This is useful for SSH sessions, where
 `#{pane_current_path}` remains the local directory in which `ssh` was started.
 When `#{pane_path}` contains a `file://host/path` URI whose host differs from
 the tmux host, the default `pane_remote=auto` mode appends a compact context such
-as `[server:/path-B]`. The context is part of the fzf display row, so it is
+as `[server:/path-B]`. The context is part of the picker display row, so it is
 searchable. Local OSC 7 paths are hidden in `auto` mode; use
 `@tmux_nexus_manager_pane_remote always` to show them or `off` to disable this
 automatic context.
@@ -361,26 +365,19 @@ bind-key f run-shell -b "~/.tmux/plugins/tmux-nexus/tnx manage pane switch"
 bind-key y run-shell -b "~/.tmux/plugins/tmux-nexus/tnx manage clipboard"
 ```
 
-### Migrating from sainnhe/tmux-fzf
+### Direct manager bindings
 
-Remove `set -g @plugin 'sainnhe/tmux-fzf'`, keep the manager binding at its
-default `Prefix+F`, and translate persistent configuration as follows:
+For the lowest possible latency (skipping `run-shell` and the bash launcher),
+bind directly to `display-popup -E` against the compiled binary:
 
 ```tmux
-set -g @tmux_nexus_manager_fzf_options "--tmux=center,86%,58%"
-set -g @tmux_nexus_manager_pane_format \
-  "#{b:pane_current_path} #{=/-26/...:#{d:pane_current_path}} [#{pane_current_command}]"
+bind-key f set-option -gqF @tnx_origin_pane '#{pane_id}' \; \
+  display-popup -E -w 86% -h 58% \
+  ~/.tmux/plugins/tmux-nexus/target/release/tnx manage pane switch --in-popup
 ```
 
-Legacy environment variables remain supported, but the tmux options above are
-preferred for new configurations.
-
-The manager calls fzf's native `--tmux` popup directly. Existing `-p`, `-w`,
-and `-h` sizes are translated in process; split layouts and explicit `-x`/`-y`
-coordinates should use native `--tmux=POSITION,WIDTH,HEIGHT` settings instead.
-Pane, window, session, and buffer previews call tmux directly without a temporary
-row snapshot or an intermediate `tnx` process. Manager pickers default to equal
-widths for the list and preview. Preview content wraps within the right-hand region.
+Manager pickers default to equal widths for the list and preview (50% / 50%).
+Preview content wraps within the right-hand region.
 To give the list 60% and the preview 40%, set:
 
 ```tmux
@@ -415,8 +412,9 @@ picker would capture and index more scrollback than needed.
    grid coordinate used by tmux copy mode.
 3. Search filters the in-memory index using literal matching by default, or
    regex matching with `--regex`.
-4. fzf displays compact rows while preview and actions resolve the selected
-   record ID against the same snapshot.
+4. The built-in Rust TUI picker (`nucleo-matcher`) displays compact rows inside
+   a tmux `display-popup` and renders previews directly from the in-memory
+   `SearchIndex` with zero temp files and zero preview subprocesses.
 5. Actions call tmux directly to jump, copy, send, or print. Jump actions
    translate the snapshot's absolute history line into tmux copy-mode's
    bottom-relative position, avoiding ambiguity when text is duplicated.
@@ -472,9 +470,10 @@ env -u TMUX -u TMUX_PANE bash tests/manage-integration.sh
 uv run --no-project python tests/manage-popup-integration.py
 ```
 
-The tmux integration tests require `tmux`; picker workflows and CI also require
-`fzf` 0.60.3+ for native manager popups. Terminal tests use `uv` and Python's
-standard library. Every test server uses its own explicit tmux socket.
+The tmux integration tests require only `tmux` (no `fzf` dependency; tests even
+place failing `fzf`/`fzf-tmux` stubs first in `PATH`). Terminal tests use `uv`
+and Python's standard library. Every test server uses its own explicit tmux
+socket.
 
 On tmux with floating panes, also run
 `uv run --no-project python tests/motion-lifecycle.py` to exercise startup
