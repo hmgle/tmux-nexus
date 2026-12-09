@@ -33,26 +33,26 @@ export PATH="$TMP/bin:$PATH"
 TNX_LAUNCH_KEY=G TNX_MOTION_KEY=M TNX_MOTION2_KEY=N bash "$plugin/tmux_nexus.tmux"
 
 bindings="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix)"
-search_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+G[[:space:]].*tnx search')"
-pane_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+/[[:space:]].*tnx search --scope pane')"
+search_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+G[[:space:]].*display-popup.*search --in-popup')"
+pane_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+/[[:space:]].*display-popup.*search --in-popup --scope pane')"
 motion_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+M[[:space:]].*motion-s.sh')"
 motion2_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+N[[:space:]].*motion-s2.sh')"
-manager_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+F[[:space:]].*tnx manage')"
-printf '%s\n' "$search_binding" | grep -Fq 'plugin\\ space'
-printf '%s\n' "$search_binding" | grep -Fq 'quote/tnx search'
-printf '%s\n' "$pane_binding" | grep -Fq 'plugin\\ space'
-printf '%s\n' "$pane_binding" | grep -Fq 'quote/tnx search --scope pane'
+manager_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+F[[:space:]].*display-popup.*manage --in-popup')"
+printf '%s\n' "$search_binding" | grep -Fq "plugin space'quote/tnx"
+printf '%s\n' "$search_binding" | grep -Fq '@tnx_origin_pane'
+printf '%s\n' "$pane_binding" | grep -Fq "plugin space'quote/tnx"
+printf '%s\n' "$pane_binding" | grep -Fq 'search --in-popup --scope pane'
 printf '%s\n' "$motion_binding" | grep -Fq 'plugin\\ space'
 printf '%s\n' "$motion_binding" | grep -Fq 'quote/scripts/motion-s.sh'
 printf '%s\n' "$motion2_binding" | grep -Fq 'plugin\\ space'
 printf '%s\n' "$motion2_binding" | grep -Fq 'quote/scripts/motion-s2.sh'
-printf '%s\n' "$manager_binding" | grep -Fq 'plugin\\ space'
-printf '%s\n' "$manager_binding" | grep -Fq 'quote/tnx manage'
+printf '%s\n' "$manager_binding" | grep -Fq "plugin space'quote/tnx"
+printf '%s\n' "$manager_binding" | grep -Fq 'manage --in-popup'
 
 TNX_PANE_KEY=P bash "$plugin/tmux_nexus.tmux"
 pane_env_binding="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix |
-    grep -E 'prefix[[:space:]]+P[[:space:]].*tnx search --scope pane')"
-printf '%s\n' "$pane_env_binding" | grep -Fq 'plugin\\ space'
+    grep -E 'prefix[[:space:]]+P[[:space:]].*display-popup.*search --in-popup --scope pane')"
+printf '%s\n' "$pane_env_binding" | grep -Fq "plugin space'quote/tnx"
 
 TNX_PROMPT_QUERY=1 TNX_LAUNCH_KEY=Q TNX_PANE_KEY=W bash "$plugin/tmux_nexus.tmux"
 prompt_bindings="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix)"

@@ -264,18 +264,11 @@ real_tmux = shutil.which("tmux")
 
 fake_bin = tmp / "bin"
 fake_bin.mkdir()
-log_file = tmp / "fzf-input.txt"
-fake_fzf = fake_bin / "fzf"
-fake_fzf.write_text(
-    "#!/usr/bin/env bash\n"
-    f"cat > {shlex.quote(str(log_file))}\n"
-    "printf 'enter\\n'\n"
-    f"head -n 1 {shlex.quote(str(log_file))}\n"
-)
-fake_fzf.chmod(0o755)
-fake_fzf_tmux = fake_bin / "fzf-tmux"
-fake_fzf_tmux.write_text(fake_fzf.read_text())
-fake_fzf_tmux.chmod(0o755)
+# Failing stubs prove prompt_query search uses the native popup picker, never fzf.
+for tool in ("fzf", "fzf-tmux"):
+    stub = fake_bin / tool
+    stub.write_text(f"#!/usr/bin/env bash\necho unexpected-{tool} >&2\nexit 99\n")
+    stub.chmod(0o755)
 
 env = {
     k: v for k, v in os.environ.items()
@@ -389,21 +382,21 @@ try:
         subprocess.check_call(["bash", str(install_dir / "tmux_nexus.tmux")], env=load_env, timeout=5)
 
         # 1. Global prompt search (Prefix+g) finds special-character lines across panes.
-        if log_file.exists():
-            log_file.unlink()
         tmux("select-window", "-t", pane)
         output.clear()
         os.write(master, b"\x02g")
         wait_until(lambda: b"history search:" in output, f"{dir_name!r} history search prompt")
+        output.clear()
         os.write(master, query.encode("utf-8") + b"\r")
+        wait_until(
+            lambda: b"pane-only" in output and b"other-only" in output and b"2/2" in output,
+            f"{dir_name!r} global native picker matches",
+        )
+        os.write(master, b"\r")
         wait_until(
             lambda: jumped_to(pane, pane_line) or jumped_to(other, other_line),
             f"{dir_name!r} jump after global prompt search",
         )
-        # Read fake-fzf output only after the jump completes so writes have finished.
-        matches = log_file.read_text()
-        assert pane_line in matches and other_line in matches, f"{dir_name!r} unexpected global matches: {matches!r}"
-        assert "noise line" not in matches, f"{dir_name!r} unfiltered noise in global matches: {matches!r}"
         for target in (pane, other):
             if tmux("display-message", "-p", "-t", target, "#{pane_in_mode}") == "1":
                 tmux("send-keys", "-t", target, "-X", "cancel")
@@ -411,7 +404,6 @@ try:
         # 2. Pane-scoped prompt search (Prefix+/) from pane %1 stays targeted on %1
         #    even when switching to %0 before the background search runs.
         assert other == "%1", f"expected second pane id to be %1, got {other}"
-        log_file.unlink()
         for marker in (gate_started, gate_release):
             if marker.exists():
                 marker.unlink()
@@ -424,14 +416,16 @@ try:
         wait_until(lambda: gate_started.exists(), f"{dir_name!r} background pane search start")
         tmux("select-window", "-t", pane)
         tmux("set-option", "-g", "@tnx_test_gate", "0")
+        output.clear()
         gate_release.write_text("go\n")
+        wait_until(
+            lambda: b"other-only" in output and b"1/1" in output,
+            f"{dir_name!r} pane-scoped native picker match",
+        )
+        os.write(master, b"\r")
         wait_until(
             lambda: jumped_to(other, other_line),
             f"{dir_name!r} jump back to originating pane %1",
-        )
-        pane_matches = log_file.read_text()
-        assert other_line in pane_matches and pane_line not in pane_matches, (
-            f"{dir_name!r} pane search drifted to active pane: {pane_matches!r}"
         )
         tmux("send-keys", "-t", other, "-X", "cancel")
         tmux("select-window", "-t", pane)
@@ -439,8 +433,6 @@ try:
     # 3. Concurrent prompt submissions from the same client do not clobber each
     #    other's query option: an empty second submission must finish cleanly
     #    and leave the paused first search's query intact.
-    if log_file.exists():
-        log_file.unlink()
     for marker in (gate_started, gate_release, second_done):
         if marker.exists():
             marker.unlink()
@@ -456,14 +448,16 @@ try:
     wait_until(lambda: b"history search:" in output, "second concurrent prompt")
     os.write(master, b"\r")
     wait_until(lambda: second_done.exists(), "second empty submission completed")
+    output.clear()
     gate_release.write_text("go\n")
+    wait_until(
+        lambda: b"pane-only" in output and b"other-only" in output,
+        "first concurrent search native picker after empty second submission",
+    )
+    os.write(master, b"\r")
     wait_until(
         lambda: jumped_to(pane, pane_line) or jumped_to(other, other_line),
         "first concurrent search jump after empty second submission",
-    )
-    concurrent_matches = log_file.read_text()
-    assert pane_line in concurrent_matches and other_line in concurrent_matches, (
-        f"concurrent submission clobbered query: {concurrent_matches!r}"
     )
     for target in (pane, other):
         if tmux("display-message", "-p", "-t", target, "#{pane_in_mode}") == "1":
@@ -491,30 +485,28 @@ try:
     # 5. Closing the originating pane while the pane-search prompt is open must
     #    end the search instead of falling back to another pane.
     ephemeral = tmux("new-window", "-P", "-F", "#{pane_id}", "sleep 60")
-    if log_file.exists():
-        log_file.unlink()
     output.clear()
     os.write(master, b"\x02/")
     wait_until(lambda: b"pane history search:" in output, "ephemeral pane search prompt")
     tmux("kill-pane", "-t", ephemeral)
     drain(0.1)
+    output.clear()
     os.write(master, query.encode("utf-8") + b"\r")
     drain(0.3)
-    assert not log_file.exists(), f"closed-pane search unexpectedly ran against fallback pane: {log_file.read_text()!r}"
+    assert b"history>" not in output, "closed-pane search unexpectedly opened picker against fallback pane"
     assert tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}") == "0"
     assert tmux("display-message", "-p", "-t", other, "#{pane_in_mode}") == "0"
     tmux("select-window", "-t", pane)
 
-    # 6. Empty prompt submission and Escape cancel cleanly without invoking fzf.
+    # 6. Empty prompt submission and Escape cancel cleanly without opening the picker.
     for key, payload in [(b"g", b"\r"), (b"/", b"\r"), (b"g", b"\x1b")]:
-        if log_file.exists():
-            log_file.unlink()
         output.clear()
         os.write(master, b"\x02" + key)
         wait_until(lambda: b"history search:" in output, "cancel prompt")
+        output.clear()
         os.write(master, payload)
         drain(0.25)
-        assert not log_file.exists(), f"cancel/empty submission ({key!r}, {payload!r}) unexpectedly ran search"
+        assert b"history>" not in output, f"cancel/empty submission ({key!r}, {payload!r}) unexpectedly opened picker"
         assert tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}") == "0"
 finally:
     subprocess.run(
