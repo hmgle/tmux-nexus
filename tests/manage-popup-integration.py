@@ -164,15 +164,41 @@ with tempfile.TemporaryDirectory(prefix="tnx-manager-ui-") as directory:
                     f"{command} 2>{shlex.quote(str(errors))}; touch {shlex.quote(str(done))}",
                 )
 
+        def server_has_popup_child(server_pid):
+            proc = Path("/proc")
+            if not proc.is_dir():
+                return False
+            for entry in proc.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    stat = (entry / "stat").read_text()
+                    rparen = stat.rfind(")")
+                    if rparen == -1:
+                        continue
+                    comm = stat[stat.find("(") + 1 : rparen]
+                    ppid = stat[rparen + 2 :].split()[1]
+                    if ppid == server_pid and comm in ("tnx", "env"):
+                        return True
+                except OSError:
+                    continue
+            return False
+
+        server_pid = tmux("display-message", "-p", "#{pid}")
+
         def wait_closed(expected_pane=None):
             if LAUNCH_MODE == "direct":
                 if expected_pane is not None:
                     wait(
-                        lambda: tmux("display-message", "-p", "#{pane_id}") == expected_pane,
+                        lambda: tmux("display-message", "-p", "#{pane_id}") == expected_pane
+                        and not server_has_popup_child(server_pid),
                         "popup close",
                     )
                 else:
-                    drain(0.06)
+                    wait(
+                        lambda: not server_has_popup_child(server_pid),
+                        "popup exit",
+                    )
             else:
                 wait(done.exists, "popup completion")
                 assert not errors.read_text(), errors.read_text()

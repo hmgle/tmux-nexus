@@ -7,6 +7,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-09
+
+### Added
+- Built-in Rust TUI picker (`src/picker/`) powered by `nucleo-matcher`, running
+  directly inside tmux `display-popup -E` with zero runtime dependency on `fzf`
+  or `fzf-tmux`.
+- Supports multi-term AND, `'exact`, `^prefix`, `suffix$`, `!negate`, smart
+  case, Unicode/CJK width handling, match highlighting, multi-select
+  (`Tab`/`Shift-Tab`), mouse click/wheel, synchronized-output ANSI rendering,
+  ANSI SGR-aware wrapped previews with follow/focus/scrolling, and in-popup
+  text prompts and confirmations.
+- Popup dimension options: `@tmux_nexus_popup_width`, `@tmux_nexus_popup_height`,
+  `@tmux_nexus_preview_width`, `@tmux_nexus_manager_popup_width`, and
+  `@tmux_nexus_manager_popup_height` (plus matching `TNX_*` env vars).
+
+### Changed
+- Removed all `fzf` and `fzf-tmux` dependencies, `src/fzf.rs`, `manage-preview`,
+  legacy `fzf_options` / `TMUX_FZF_*` plumbing, and disk-based `tnx_preview.*`
+  temporary preview snapshots.
+- `tmux_nexus.tmux` resolves a fresh, version-matched `tnx` binary once at load
+  time (falling back to the `tnx` launcher when stale) and binds keys directly
+  to `set-option -gqF @tnx_origin_pane '#{pane_id}' \; display-popup -E ...`,
+  eliminating `run-shell` and shell wrapper hops on every keypress.
+- `tnx manage pane switch` combines `show-options -gq`, originating pane
+  metadata, and `list-panes -a` (with server-side `#{E:...}` format expansion)
+  into a single tmux IPC call, while live previews load asynchronously with
+  request coalescing and per-session caching.
+- Multi-step manager flows (category, action, target, prompt, confirmation) stay
+  within a single persistent popup without tearing down and reopening popups.
+- History search (`tnx search`) opens the popup immediately while capturing
+  panes asynchronously in parallel, and renders previews directly from the
+  in-memory `SearchIndex` with zero disk writes and zero preview subprocesses.
+- CopyQ clipboard manager caches already-read entries in memory for both preview
+  and paste, eliminating redundant `copyq count` and `copyq read` invocations.
+
+### Fixed
+- Native popups on tmux versions with floating panes (3.7+/next-3.9) preserve
+  the originating pane via `@tnx_origin_pane` and exclude the popup's own pane
+  from pane listings and history captures.
+- Input parser preserves incomplete CSI, SS3, and multi-byte UTF-8 sequences
+  across fragmented terminal reads instead of dropping bytes or misinterpreting
+  truncated sequences as `Esc`.
+
+### Upgrade notes
+- `fzf` and `fzf-tmux` are no longer required (only `tmux` 3.3+ is needed).
+- Replace `@tmux_nexus_fzf_options` / `@tmux_nexus_manager_fzf_options` with
+  `@tmux_nexus_popup_width` / `@tmux_nexus_popup_height` and
+  `@tmux_nexus_manager_popup_width` / `@tmux_nexus_manager_popup_height`.
+- For custom direct keybindings, bind directly to
+  `set-option -gqF @tnx_origin_pane '#{pane_id}' \; display-popup -E ... tnx manage ... --in-popup`.
+
+### Validation
+- All integration suites run with failing `fzf` and `fzf-tmux` stubs first in
+  `PATH` to prove zero `fzf` dependency; GitHub CI no longer installs `fzf`.
+- Local 143-pane release benchmark (`tmux next-3.9`, 20 samples): median
+  keypress-to-`pane>` latency dropped to 28.0 ms (first/max 56.7 ms; median
+  with preview 37.5 ms), down from 56.8–105.1 ms with `fzf --tmux` and 140.6 ms
+  with `fzf-tmux`.
+
 ## [0.9.1] - 2026-12-04
 
 ### Fixed
