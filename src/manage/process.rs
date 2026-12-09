@@ -2,7 +2,7 @@ use std::{collections::HashMap, process::Command};
 
 use anyhow::{Context, Result};
 
-use super::{choose, ManagerContext, Row};
+use super::{choose, confirm_action, ManagerContext, Row};
 use crate::tmux;
 
 #[derive(Clone, Debug)]
@@ -296,16 +296,6 @@ fn signal_same_uid(process: &ProcessEntry, signal_number: i32) -> Result<()> {
     }
 }
 
-fn confirm_action(context: &ManagerContext, prompt: &str) -> Result<bool> {
-    if !context.config.confirm {
-        return Ok(true);
-    }
-    let rows = [Row::new("yes", "yes"), Row::new("no", "no")];
-    Ok(choose(&rows, context, "confirm> ", prompt, false, None)?
-        .first()
-        .is_some_and(|index| rows[*index].id == "yes"))
-}
-
 fn display_process(context: &ManagerContext, pid: u32) -> Result<()> {
     let command = if cfg!(target_os = "macos") {
         format!("top -pid {pid}")
@@ -321,7 +311,14 @@ fn popup_or_split(
     width: &str,
     height: &str,
 ) -> Result<()> {
-    if context.picker.tmux_popup {
+    context.leave_session();
+    if context.in_popup {
+        let status = Command::new("sh").args(["-c", command]).status()?;
+        if !status.success() {
+            anyhow::bail!("command exited with status {status}");
+        }
+        Ok(())
+    } else if std::env::var_os("TMUX").is_some() {
         context.tmux.run([
             "display-popup",
             "-E",

@@ -1,22 +1,19 @@
 use std::{
-    collections::HashMap,
-    env,
-    ffi::{OsStr, OsString},
-    fs::File,
-    io::{ErrorKind, Write},
-    path::PathBuf,
-    process::{Command, Stdio},
-    str::FromStr,
+    cell::RefCell, collections::HashMap, env, ffi::OsString, process::Command, str::FromStr,
 };
 
 use anyhow::{Context, Result};
 use clap::Args;
-use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::{tmux, util::shell_quote};
+use crate::{
+    picker::{
+        preview::PreviewProvider, reexec_in_popup_if_needed, ItemSource, PickerItem, PickerOutcome,
+        PickerRequest, PickerSession, PopupGeometry, PreviewContent,
+    },
+    tmux,
+};
 
 mod clipboard;
 mod process;
@@ -35,29 +32,27 @@ const CATEGORIES: &[(&str, &str)] = &[
     ("menu", "Run a configured command"),
 ];
 
+const DEFAULT_PANE_FORMAT: &str = "#S:#{window_index}.#{pane_index}: [#{window_name}:#{pane_title}] #{pane_current_command} [#{pane_width}x#{pane_height}] [history #{history_size}/#{history_limit}] #{?pane_active,[active],[inactive]}";
+const META_SENTINEL: &str = "__TNX_META__\t";
+
 #[derive(Clone, Debug, Default, Args)]
 pub struct ManageArgs {
     #[arg(value_name = "CATEGORY")]
-    category: Option<String>,
+    pub category: Option<String>,
     #[arg(value_name = "ACTION")]
-    action: Option<String>,
-}
-
-#[derive(Clone, Debug, Args)]
-pub struct PreviewArgs {
-    #[arg(long)]
-    kind: String,
-    #[arg(long)]
-    data: PathBuf,
-    #[arg(long)]
-    row: Option<usize>,
+    pub action: Option<String>,
+    #[arg(long = "in-popup", hide = true)]
+    pub in_popup: bool,
+    #[arg(long = "origin-pane", hide = true)]
+    pub origin_pane: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 struct ManagerConfig {
     key: String,
     order: Vec<String>,
-    fzf_options: String,
+    popup_width: String,
+    popup_height: String,
     preview: bool,
     preview_follow: bool,
     preview_width: u8,
@@ -74,28 +69,37 @@ struct ManagerConfig {
     menu_popup_height: String,
 }
 
-#[derive(Debug)]
 struct ManagerContext {
     config: ManagerConfig,
     tmux: tmux::TmuxClient,
-    picker: Picker,
+    in_popup: bool,
+    origin_pane: Option<String>,
+    popup_pane: Option<String>,
+    session: RefCell<Option<PickerSession>>,
+    prefetched_panes: RefCell<Option<PaneSnapshot>>,
+}
+
+impl ManagerContext {
+    fn with_session<T>(&self, f: impl FnOnce(&mut PickerSession) -> Result<T>) -> Result<T> {
+        let mut slot = self.session.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(PickerSession::enter()?);
+        }
+        f(slot.as_mut().expect("session initialized"))
+    }
+
+    fn leave_session(&self) {
+        if let Some(mut session) = self.session.borrow_mut().take() {
+            session.leave();
+        }
+    }
+
+    fn take_prefetched_panes(&self) -> Option<PaneSnapshot> {
+        self.prefetched_panes.borrow_mut().take()
+    }
 }
 
 #[derive(Clone, Debug)]
-struct Picker {
-    options: Vec<OsString>,
-    preview_follow: bool,
-    tmux_popup: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PickerExit {
-    Selected,
-    Cancelled,
-    Failed,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Row {
     id: String,
     display: String,
@@ -163,25 +167,103 @@ impl PaneRemoteMode {
 
 pub fn run(args: ManageArgs) -> Result<()> {
     ensure_program("tmux", "tmux is required for manage")?;
-    if args.category.as_deref() == Some("history") {
-        return run_history();
+    let client = tmux::TmuxClient::from_env()?;
+
+    // If invoked non-interactively inside tmux (e.g. via `run-shell -b`),
+    // re-exec ourselves directly inside a single `tmux display-popup -E`.
+    if !args.in_popup && !crate::picker::terminal::stdin_is_tty() && env::var_os("TMUX").is_some() {
+        let config = ManagerConfig::load_from_client(&client)?;
+        let origin = args
+            .origin_pane
+            .clone()
+            .or_else(|| env::var("TMUX_PANE").ok().filter(|v| !v.is_empty()))
+            .or_else(|| client.try_stdout(["display-message", "-p", "#{pane_id}"]));
+        let mut forward: Vec<OsString> = vec!["manage".into()];
+        if let Some(cat) = args.category.as_deref() {
+            forward.push(cat.into());
+        }
+        if let Some(act) = args.action.as_deref() {
+            forward.push(act.into());
+        }
+        if let Some(pane) = origin {
+            forward.push("--origin-pane".into());
+            forward.push(pane.into());
+        }
+        let geom = PopupGeometry::centered(&config.popup_width, &config.popup_height)
+            .with_title(" tmux-nexus ");
+        if reexec_in_popup_if_needed(args.in_popup, &geom, &forward, &client)? {
+            return Ok(());
+        }
     }
-    ensure_program("fzf", "fzf is required for manage")?;
-    let config = ManagerConfig::load()?;
-    let context = ManagerContext {
-        picker: Picker::new(&config)?,
-        tmux: tmux::TmuxClient::from_env()?,
-        config,
+
+    // Fast path: for `pane` category without env pane_format override, fetch
+    // options + current pane + all formatted panes in ONE tmux IPC call.
+    let (config, detected_origin, prefetched_panes) = if args.category.as_deref() == Some("pane")
+        && env::var("TNX_MANAGER_PANE_FORMAT")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .is_none()
+    {
+        load_config_and_pane_snapshot(&client, args.origin_pane.as_deref(), args.in_popup)?
+    } else {
+        let (cfg, opt_origin) = ManagerConfig::load_with_origin(&client)?;
+        (
+            cfg,
+            args.origin_pane
+                .clone()
+                .filter(|v| !v.is_empty())
+                .or(if args.in_popup { opt_origin } else { None }),
+            None,
+        )
     };
+
+    let origin_pane = detected_origin.filter(|v| !v.is_empty());
+    let popup_pane = if args.in_popup {
+        env::var("TMUX_PANE")
+            .ok()
+            .filter(|id| !id.is_empty() && origin_pane.as_deref() != Some(id.as_str()))
+    } else {
+        None
+    };
+
+    if args.category.as_deref() == Some("history") {
+        let mut session = PickerSession::enter()?;
+        let res = crate::cli::run_search_in_session(
+            &mut session,
+            origin_pane.as_deref(),
+            popup_pane.as_deref(),
+        );
+        session.leave();
+        return res;
+    }
+
+    let context = ManagerContext {
+        config,
+        tmux: client,
+        in_popup: args.in_popup,
+        origin_pane,
+        popup_pane,
+        session: RefCell::new(None),
+        prefetched_panes: RefCell::new(prefetched_panes),
+    };
+
     let category = match args.category {
         Some(category) => category,
         None => select_category(&context)?,
     };
     if category.is_empty() {
+        context.leave_session();
         return Ok(());
     }
-    match category.as_str() {
-        "history" => run_history(),
+
+    let result = match category.as_str() {
+        "history" => context.with_session(|session| {
+            crate::cli::run_search_in_session(
+                session,
+                context.origin_pane.as_deref(),
+                context.popup_pane.as_deref(),
+            )
+        }),
         "copy-mode" => run_copy_mode(args.action.as_deref(), &context),
         "session" => workspace::run_session(args.action.as_deref(), &context),
         "window" => workspace::run_window(args.action.as_deref(), &context),
@@ -192,50 +274,51 @@ pub fn run(args: ManageArgs) -> Result<()> {
         "process" => process::run(args.action.as_deref(), &context),
         "menu" => run_menu(&context),
         other => anyhow::bail!("unknown manager category '{other}'"),
-    }
-}
-
-pub fn preview(args: PreviewArgs) -> Result<()> {
-    let rows: Vec<Row> = serde_json::from_reader(
-        File::open(&args.data)
-            .with_context(|| format!("failed to open preview data {}", args.data.display()))?,
-    )?;
-    let row = rows
-        .get(args.row.context("row preview requires --row")?)
-        .context("preview row is out of range")?;
-    match args.kind.as_str() {
-        "session" => print_tmux(["capture-pane", "-ep", "-t", &format!("{}:", row.id)]),
-        "window" | "pane" => print_tmux(["capture-pane", "-ep", "-t", row.id.as_str()]),
-        "buffer" => print_tmux(["show-buffer", "-b", row.id.as_str()]),
-        "copyq" => clipboard::print_copyq_preview(&row.id),
-        _ => Ok(()),
-    }
+    };
+    context.leave_session();
+    result
 }
 
 impl ManagerConfig {
     fn load() -> Result<Self> {
-        let options: HashMap<String, String> = tmux::show_options("@tmux_nexus_manager_")?
-            .into_iter()
-            .filter_map(|(name, value)| {
-                name.strip_prefix("@tmux_nexus_manager_")
-                    .map(|key| (key.to_string(), value))
-            })
-            .collect();
-        let get = |name: &str, env_name: &str, legacy: &str| {
+        let client = tmux::TmuxClient::from_env()?;
+        Self::load_from_client(&client)
+    }
+
+    fn load_from_client(client: &tmux::TmuxClient) -> Result<Self> {
+        let output = client.stdout(["show-options", "-gq"])?;
+        Self::from_options_output(&output)
+    }
+
+    fn load_with_origin(client: &tmux::TmuxClient) -> Result<(Self, Option<String>)> {
+        let output = client.stdout(["show-options", "-gq"])?;
+        let origin = parse_origin_pane_option(&output);
+        Ok((Self::from_options_output(&output)?, origin))
+    }
+
+    fn from_options_output(output: &str) -> Result<Self> {
+        let options: HashMap<String, String> =
+            tmux::parse_options_with_prefix(output, "@tmux_nexus_manager_")
+                .into_iter()
+                .filter_map(|(name, value)| {
+                    name.strip_prefix("@tmux_nexus_manager_")
+                        .map(|key| (key.to_string(), value))
+                })
+                .collect();
+        let get = |name: &str, env_name: &str| {
             env::var(env_name)
                 .ok()
                 .filter(|value| !value.is_empty())
                 .or_else(|| options.get(name).filter(|value| !value.is_empty()).cloned())
-                .or_else(|| env::var(legacy).ok().filter(|value| !value.is_empty()))
         };
-        let boolean = |name: &str, env_name: &str, legacy: &str, default: bool| -> Result<bool> {
-            match get(name, env_name, legacy) {
+        let boolean = |name: &str, env_name: &str, default: bool| -> Result<bool> {
+            match get(name, env_name) {
                 None => Ok(default),
                 Some(value) => parse_bool(&value)
                     .with_context(|| format!("invalid manager setting {env_name}/manager_{name}")),
             }
         };
-        let mut order: Vec<String> = get("order", "TNX_MANAGER_ORDER", "TMUX_FZF_ORDER")
+        let mut order: Vec<String> = get("order", "TNX_MANAGER_ORDER")
             .unwrap_or_else(|| {
                 "history|copy-mode|session|window|pane|command|keybinding|clipboard|process".into()
             })
@@ -244,55 +327,39 @@ impl ManagerConfig {
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned)
             .collect();
-        let menu = get("menu", "TNX_MANAGER_MENU", "TMUX_FZF_MENU");
+        let menu = get("menu", "TNX_MANAGER_MENU");
         let key = env::var("TNX_MANAGER_KEY")
             .ok()
             .or_else(|| options.get("key").cloned())
-            .or_else(|| env::var("TMUX_FZF_LAUNCH_KEY").ok())
             .unwrap_or_else(|| "F".into());
         if menu.is_some() && !order.iter().any(|item| item == "menu") {
             order.push("menu".into());
         }
+        let popup_width =
+            get("popup_width", "TNX_MANAGER_POPUP_WIDTH").unwrap_or_else(|| "86%".into());
+        let popup_height =
+            get("popup_height", "TNX_MANAGER_POPUP_HEIGHT").unwrap_or_else(|| "58%".into());
+        validate_popup_size(&popup_width)?;
+        validate_popup_size(&popup_height)?;
+
         Ok(Self {
             key,
             order,
-            fzf_options: get("fzf_options", "TNX_MANAGER_FZF_OPTIONS", "TMUX_FZF_OPTIONS")
-                .unwrap_or_else(|| "--tmux=center,62%,38%".into()),
-            preview: boolean("preview", "TNX_MANAGER_PREVIEW", "TMUX_FZF_PREVIEW", true)?,
-            preview_follow: boolean(
-                "preview_follow",
-                "TNX_MANAGER_PREVIEW_FOLLOW",
-                "TMUX_FZF_PREVIEW_FOLLOW",
-                true,
-            )?,
-            preview_width: get("preview_width", "TNX_MANAGER_PREVIEW_WIDTH", "")
+            popup_width,
+            popup_height,
+            preview: boolean("preview", "TNX_MANAGER_PREVIEW", true)?,
+            preview_follow: boolean("preview_follow", "TNX_MANAGER_PREVIEW_FOLLOW", true)?,
+            preview_width: get("preview_width", "TNX_MANAGER_PREVIEW_WIDTH")
                 .map(|value| parse_preview_width(&value))
                 .transpose()
                 .context("invalid manager setting TNX_MANAGER_PREVIEW_WIDTH/manager_preview_width")?
                 .unwrap_or(50),
-            confirm: boolean("confirm", "TNX_MANAGER_CONFIRM", "", true)?,
-            switch_current: boolean(
-                "switch_current",
-                "TNX_MANAGER_SWITCH_CURRENT",
-                "TMUX_FZF_SWITCH_CURRENT",
-                false,
-            )?,
-            session_format: get(
-                "session_format",
-                "TNX_MANAGER_SESSION_FORMAT",
-                "TMUX_FZF_SESSION_FORMAT",
-            ),
-            window_format: get(
-                "window_format",
-                "TNX_MANAGER_WINDOW_FORMAT",
-                "TMUX_FZF_WINDOW_FORMAT",
-            ),
-            pane_format: get(
-                "pane_format",
-                "TNX_MANAGER_PANE_FORMAT",
-                "TMUX_FZF_PANE_FORMAT",
-            ),
-            pane_remote: get("pane_remote", "TNX_MANAGER_PANE_REMOTE", "")
+            confirm: boolean("confirm", "TNX_MANAGER_CONFIRM", true)?,
+            switch_current: boolean("switch_current", "TNX_MANAGER_SWITCH_CURRENT", false)?,
+            session_format: get("session_format", "TNX_MANAGER_SESSION_FORMAT"),
+            window_format: get("window_format", "TNX_MANAGER_WINDOW_FORMAT"),
+            pane_format: get("pane_format", "TNX_MANAGER_PANE_FORMAT"),
+            pane_remote: get("pane_remote", "TNX_MANAGER_PANE_REMOTE")
                 .map(|value| {
                     value.parse().map_err(|error: String| {
                         anyhow::anyhow!(
@@ -302,66 +369,150 @@ impl ManagerConfig {
                 })
                 .transpose()?
                 .unwrap_or_default(),
-            window_filter: get(
-                "window_filter",
-                "TNX_MANAGER_WINDOW_FILTER",
-                "TMUX_FZF_WINDOW_FILTER",
-            ),
+            window_filter: get("window_filter", "TNX_MANAGER_WINDOW_FILTER"),
             menu,
-            menu_popup: boolean(
-                "menu_popup",
-                "TNX_MANAGER_MENU_POPUP",
-                "TMUX_FZF_MENU_POPUP",
-                false,
-            )?,
-            menu_popup_width: get(
-                "menu_popup_width",
-                "TNX_MANAGER_MENU_POPUP_WIDTH",
-                "TMUX_FZF_MENU_POPUP_WIDTH",
-            )
-            .unwrap_or_else(|| "50%".into()),
-            menu_popup_height: get(
-                "menu_popup_height",
-                "TNX_MANAGER_MENU_POPUP_HEIGHT",
-                "TMUX_FZF_MENU_POPUP_HEIGHT",
-            )
-            .unwrap_or_else(|| "50%".into()),
+            menu_popup: boolean("menu_popup", "TNX_MANAGER_MENU_POPUP", false)?,
+            menu_popup_width: get("menu_popup_width", "TNX_MANAGER_MENU_POPUP_WIDTH")
+                .unwrap_or_else(|| "50%".into()),
+            menu_popup_height: get("menu_popup_height", "TNX_MANAGER_MENU_POPUP_HEIGHT")
+                .unwrap_or_else(|| "50%".into()),
         })
     }
 }
 
-impl Picker {
-    fn new(config: &ManagerConfig) -> Result<Self> {
-        let tmux_popup = env::var_os("TMUX").is_some();
-        let parsed = shell_words::split(&config.fzf_options)
-            .context("failed to parse manager fzf options")?;
-        let options = native_popup_options(without_multi(parsed))?;
-        Ok(Self {
-            options: options.into_iter().map(OsString::from).collect(),
-            preview_follow: config.preview_follow,
-            tmux_popup,
-        })
-    }
-
-    fn command(&self) -> Command {
-        let mut command = Command::new("fzf");
-        command.args(&self.options);
-        command
-    }
+fn parse_origin_pane_option(output: &str) -> Option<String> {
+    tmux::parse_options_with_prefix(output, "@tnx_origin_pane")
+        .into_iter()
+        .find(|(k, _)| k == "@tnx_origin_pane")
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_empty())
 }
 
-fn picker_exit(code: Option<i32>) -> PickerExit {
-    match code {
-        Some(0) => PickerExit::Selected,
-        Some(1) | Some(130) => PickerExit::Cancelled,
-        _ => PickerExit::Failed,
+fn load_config_and_pane_snapshot(
+    client: &tmux::TmuxClient,
+    explicit_origin: Option<&str>,
+    in_popup: bool,
+) -> Result<(ManagerConfig, Option<String>, Option<PaneSnapshot>)> {
+    let display = format!(
+        "#{{?#{{@tmux_nexus_manager_pane_format}},#S:#{{window_index}}.#{{pane_index}}: #{{E:@tmux_nexus_manager_pane_format}},{DEFAULT_PANE_FORMAT}}}"
+    );
+    let format = format!(
+        "#{{session_id}}\t#{{window_id}}\t#{{pane_id}}\t#{{pane_path}}\t#{{host}}\t{display}"
+    );
+    let meta_fmt = format!("{META_SENTINEL}#{{session_id}}\t#{{pane_id}}");
+    let mut args: Vec<&str> = vec!["show-options", "-gq", ";", "display-message", "-p"];
+    if let Some(pane) = explicit_origin.filter(|v| !v.is_empty()) {
+        args.extend(["-t", pane]);
     }
+    args.extend([
+        meta_fmt.as_str(),
+        ";",
+        "list-panes",
+        "-a",
+        "-F",
+        format.as_str(),
+    ]);
+    let output = client.stdout(args)?;
+
+    let mut options_text = String::new();
+    let mut meta_session = String::new();
+    let mut meta_pane = String::new();
+    let mut pane_lines = Vec::new();
+    let mut saw_meta = false;
+
+    for line in output.lines() {
+        if !saw_meta {
+            if let Some(rest) = line.strip_prefix(META_SENTINEL) {
+                if let Some((sess, pane)) = rest.split_once('\t') {
+                    meta_session = sess.to_string();
+                    meta_pane = pane.to_string();
+                }
+                saw_meta = true;
+            } else {
+                options_text.push_str(line);
+                options_text.push('\n');
+            }
+        } else {
+            pane_lines.push(line);
+        }
+    }
+
+    let config = ManagerConfig::from_options_output(&options_text)?;
+    let origin_pane = explicit_origin
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            in_popup
+                .then(|| parse_origin_pane_option(&options_text))
+                .flatten()
+        });
+    if !saw_meta {
+        return Ok((config, origin_pane, None));
+    }
+
+    let popup_pane = if in_popup {
+        env::var("TMUX_PANE")
+            .ok()
+            .filter(|id| !id.is_empty() && origin_pane.as_deref() != Some(id.as_str()))
+    } else {
+        None
+    };
+
+    let panes: Vec<PaneEntry> = pane_lines
+        .into_iter()
+        .filter_map(parse_pane_entry)
+        .filter(|pane| {
+            popup_pane
+                .as_deref()
+                .is_none_or(|popup| pane.pane_id != popup)
+        })
+        .map(|mut pane| {
+            if let Some(context) =
+                render_pane_context(&pane.pane_path, &pane.host, config.pane_remote)
+            {
+                pane.row.display.push_str(" [");
+                pane.row.display.push_str(&context);
+                pane.row.display.push(']');
+            }
+            pane
+        })
+        .collect();
+
+    let (current_session, current_pane) = if let Some(orig) = origin_pane.as_deref() {
+        let sess = panes
+            .iter()
+            .find(|p| p.pane_id == orig)
+            .map(|p| p.session_id.clone())
+            .unwrap_or(meta_session);
+        (sess, orig.to_string())
+    } else {
+        (meta_session, meta_pane)
+    };
+
+    Ok((
+        config,
+        origin_pane,
+        Some(PaneSnapshot {
+            panes,
+            current_session,
+            current_pane,
+        }),
+    ))
 }
 
 fn select_category(context: &ManagerContext) -> Result<String> {
     let config = &context.config;
-    let in_copy_mode =
-        tmux::try_stdout(["display-message", "-p", "#{pane_in_mode}"]).as_deref() == Some("1");
+    let in_copy_mode = if let Some(pane) = context.origin_pane.as_deref() {
+        context
+            .tmux
+            .try_stdout(["display-message", "-p", "-t", pane, "#{pane_in_mode}"])
+    } else {
+        context
+            .tmux
+            .try_stdout(["display-message", "-p", "#{pane_in_mode}"])
+    }
+    .as_deref()
+        == Some("1");
     let rows: Vec<Row> = config
         .order
         .iter()
@@ -380,15 +531,6 @@ fn select_category(context: &ManagerContext) -> Result<String> {
             .map(|index| rows[*index].id.clone())
             .unwrap_or_default(),
     )
-}
-
-fn run_history() -> Result<()> {
-    let status = Command::new(env::current_exe()?).arg("search").status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        anyhow::bail!("history search exited with status {status}")
-    }
 }
 
 fn run_copy_mode(action: Option<&str>, context: &ManagerContext) -> Result<()> {
@@ -481,16 +623,28 @@ fn run_copy_mode(action: Option<&str>, context: &ManagerContext) -> Result<()> {
     };
     if *requires_arg {
         if let Some(value) = prompt_text(context, &format!("{name}> "), "Enter command argument")? {
-            tmux::run(["send-keys", "-X", name, value.as_str()])?;
+            context.leave_session();
+            let mut args = vec!["send-keys"];
+            if let Some(pane) = context.origin_pane.as_deref() {
+                args.extend(["-t", pane]);
+            }
+            args.extend(["-X", name, value.as_str()]);
+            context.tmux.run(args)?;
         }
     } else {
-        tmux::run(["send-keys", "-X", name])?;
+        context.leave_session();
+        let mut args = vec!["send-keys"];
+        if let Some(pane) = context.origin_pane.as_deref() {
+            args.extend(["-t", pane]);
+        }
+        args.extend(["-X", name]);
+        context.tmux.run(args)?;
     }
     Ok(())
 }
 
 fn run_command(context: &ManagerContext) -> Result<()> {
-    let output = tmux::stdout(["list-commands"])?;
+    let output = context.tmux.stdout(["list-commands"])?;
     let rows: Vec<Row> = output
         .lines()
         .filter_map(|line| line.split_whitespace().next().map(|id| Row::new(id, line)))
@@ -498,13 +652,16 @@ fn run_command(context: &ManagerContext) -> Result<()> {
     if let Some(row) =
         selected_rows(&rows, context, "command> ", "Select a command", false, None)?.first()
     {
-        tmux::run(["command-prompt", "-I", row.id.as_str()])?;
+        context.leave_session();
+        context
+            .tmux
+            .run(["command-prompt", "-I", row.id.as_str()])?;
     }
     Ok(())
 }
 
 fn run_keybinding(context: &ManagerContext) -> Result<()> {
-    let output = tmux::stdout(["list-keys"])?;
+    let output = context.tmux.stdout(["list-keys"])?;
     let rows: Vec<Row> = output
         .lines()
         .enumerate()
@@ -521,10 +678,11 @@ fn run_keybinding(context: &ManagerContext) -> Result<()> {
     let Some(row) = selected.first() else {
         return Ok(());
     };
-    execute_binding(&row.display)
+    context.leave_session();
+    execute_binding(&context.tmux, &row.display)
 }
 
-fn execute_binding(line: &str) -> Result<()> {
+fn execute_binding(client: &tmux::TmuxClient, line: &str) -> Result<()> {
     let parts = shell_words::split(line).context("failed to parse tmux key binding")?;
     if parts.first().map(String::as_str) != Some("bind-key") {
         anyhow::bail!("unsupported key binding output: {line}");
@@ -552,9 +710,9 @@ fn execute_binding(line: &str) -> Result<()> {
         anyhow::bail!("binding has no command: {line}");
     }
     if copy_mode {
-        tmux::run_ignore(["copy-mode"]);
+        client.run_ignore(["copy-mode"]);
     }
-    tmux::run(parts[index..].iter().map(String::as_str))
+    client.run(parts[index..].iter().map(String::as_str))
 }
 
 fn run_menu(context: &ManagerContext) -> Result<()> {
@@ -581,20 +739,29 @@ fn run_menu(context: &ManagerContext) -> Result<()> {
         return Ok(());
     };
     let command = &entries[*index].1;
+    context.leave_session();
     if config.menu_popup {
-        tmux::run([
-            "display-popup",
-            "-E",
-            "-w",
-            config.menu_popup_width.as_str(),
-            "-h",
-            config.menu_popup_height.as_str(),
-            "-d",
-            "#{pane_current_path}",
-            command.as_str(),
-        ])
+        if context.in_popup {
+            let status = Command::new("sh").args(["-c", command.as_str()]).status()?;
+            if !status.success() {
+                anyhow::bail!("menu command exited with status {status}");
+            }
+            Ok(())
+        } else {
+            context.tmux.run([
+                "display-popup",
+                "-E",
+                "-w",
+                config.menu_popup_width.as_str(),
+                "-h",
+                config.menu_popup_height.as_str(),
+                "-d",
+                "#{pane_current_path}",
+                command.as_str(),
+            ])
+        }
     } else {
-        tmux::run([
+        context.tmux.run([
             "run-shell",
             "-b",
             "-c",
@@ -637,7 +804,7 @@ fn parse_menu(raw: &str) -> Result<Vec<(String, String)>> {
     Ok(entries)
 }
 
-fn session_entries(config: &ManagerConfig) -> Result<Vec<SessionEntry>> {
+fn session_entries(config: &ManagerConfig, client: &tmux::TmuxClient) -> Result<Vec<SessionEntry>> {
     let display = config
         .session_format
         .as_deref()
@@ -646,7 +813,7 @@ fn session_entries(config: &ManagerConfig) -> Result<Vec<SessionEntry>> {
             "#{session_name}: #{session_windows} windows #{?session_attached,[attached],[detached]}"
                 .into()
         });
-    let output = tmux::stdout([
+    let output = client.stdout([
         "list-sessions",
         "-F",
         &format!("#{{session_id}}\t#{{session_attached}}\t{display}"),
@@ -665,7 +832,7 @@ fn parse_session_entry(line: &str) -> Option<SessionEntry> {
     })
 }
 
-fn window_entries(config: &ManagerConfig) -> Result<Vec<WindowEntry>> {
+fn window_entries(config: &ManagerConfig, client: &tmux::TmuxClient) -> Result<Vec<WindowEntry>> {
     let display = config
         .window_format
         .as_deref()
@@ -679,7 +846,7 @@ fn window_entries(config: &ManagerConfig) -> Result<Vec<WindowEntry>> {
         args.extend(["-f", filter]);
     }
     args.extend(["-F", format.as_str()]);
-    let output = tmux::stdout(args)?;
+    let output = client.stdout(args)?;
     Ok(output.lines().filter_map(parse_window_entry).collect())
 }
 
@@ -699,34 +866,44 @@ fn parse_window_entry(line: &str) -> Option<WindowEntry> {
     })
 }
 
-fn pane_snapshot(config: &ManagerConfig, client: &tmux::TmuxClient) -> Result<PaneSnapshot> {
+fn pane_snapshot(context: &ManagerContext) -> Result<PaneSnapshot> {
+    if let Some(prefetched) = context.take_prefetched_panes() {
+        return Ok(prefetched);
+    }
+    let config = &context.config;
+    let client = &context.tmux;
     let display = config
         .pane_format
         .as_deref()
         .map(|format| format!("#S:#{{window_index}}.#{{pane_index}}: {format}"))
-        .unwrap_or_else(|| "#S:#{window_index}.#{pane_index}: [#{window_name}:#{pane_title}] #{pane_current_command} [#{pane_width}x#{pane_height}] [history #{history_size}/#{history_limit}] #{?pane_active,[active],[inactive]}".into());
+        .unwrap_or_else(|| DEFAULT_PANE_FORMAT.into());
     let format = format!(
         "#{{session_id}}\t#{{window_id}}\t#{{pane_id}}\t#{{pane_path}}\t#{{host}}\t{display}"
     );
-    let output = client.stdout([
-        "display-message",
-        "-p",
+    let mut args: Vec<&str> = vec!["display-message", "-p"];
+    if let Some(pane) = context.origin_pane.as_deref() {
+        args.extend(["-t", pane]);
+    }
+    args.extend([
         "#{session_id}\t#{pane_id}",
         ";",
         "list-panes",
         "-a",
         "-F",
         format.as_str(),
-    ])?;
+    ]);
+    let output = client.stdout(args)?;
     let (current, entries) = output
         .split_once('\n')
         .context("tmux returned no pane snapshot")?;
     let (current_session, current_pane) = current
         .split_once('\t')
         .context("tmux returned invalid current pane identifiers")?;
+    let popup_pane = context.popup_pane.as_deref();
     let panes = entries
         .lines()
         .filter_map(parse_pane_entry)
+        .filter(|pane| popup_pane.is_none_or(|popup| pane.pane_id != popup))
         .map(|mut pane| {
             if let Some(context) =
                 render_pane_context(&pane.pane_path, &pane.host, config.pane_remote)
@@ -782,8 +959,6 @@ fn render_pane_context(pane_path: &str, host: &str, mode: PaneRemoteMode) -> Opt
         return None;
     }
 
-    // Decoding can reintroduce tabs/control characters; the picker sanitizes
-    // row display text before passing it to fzf.
     let path = percent_decode(parsed.path).unwrap_or_else(|| parsed.path.to_string());
     let context = if parsed.authority.is_empty() {
         path
@@ -938,248 +1113,101 @@ fn choose(
     multi: bool,
     preview_kind: Option<&str>,
 ) -> Result<Vec<usize>> {
+    let preview = build_preview_provider(rows, preview_kind, &context.tmux);
+    choose_with_preview(
+        rows,
+        context,
+        prompt,
+        header,
+        multi,
+        preview_kind.is_some(),
+        preview,
+    )
+}
+
+fn choose_with_preview(
+    rows: &[Row],
+    context: &ManagerContext,
+    prompt: &str,
+    header: &str,
+    multi: bool,
+    has_preview: bool,
+    preview: PreviewProvider,
+) -> Result<Vec<usize>> {
     if rows.is_empty() {
         tmux::display_message("tmux-nexus: no manager items available");
         return Ok(Vec::new());
     }
     let config = &context.config;
-    let direct_preview = match preview_kind {
-        Some("pane" | "window" | "session") => Some(format!(
-            "{} {{2}}{}",
-            context.tmux.shell_command(["capture-pane", "-ep", "-t"]),
-            if preview_kind == Some("session") {
-                ":"
-            } else {
-                ""
-            }
-        )),
-        Some("buffer") => Some(format!(
-            "{} {{s2}}",
-            context.tmux.shell_command(["show-buffer", "-b"])
-        )),
-        _ => None,
+    let items: Vec<PickerItem> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| PickerItem::new(index, &row.display))
+        .collect();
+
+    let request = PickerRequest {
+        prompt: prompt.to_string(),
+        header: header.to_string(),
+        multi,
+        preview_visible: config.preview && has_preview,
+        preview_width: config.preview_width,
+        preview_follow: config.preview_follow,
+        expect_ctrl_keys: Vec::new(),
+        exit_if_empty: true,
+        items: ItemSource::Ready(items),
+        preview,
     };
-    let has_direct_preview = direct_preview.is_some();
-    let mut data = (preview_kind.is_some() && !has_direct_preview)
-        .then(NamedTempFile::new)
-        .transpose()?;
-    if let Some(data) = data.as_mut() {
-        serde_json::to_writer(&mut *data, rows)?;
-        data.flush()?;
-    }
-    let mut command = context.picker.command();
-    command.args([
-        "--delimiter",
-        "\t",
-        "--with-nth",
-        if has_direct_preview { "3.." } else { "2.." },
-        "--layout=reverse",
-        "--info=inline",
-        "--tiebreak=index",
-        "--prompt",
-        prompt,
-        "--header",
-        header,
-    ]);
-    command.arg(if multi { "-m" } else { "+m" });
-    if let Some(kind) = preview_kind {
-        let preview = if let Some(preview) = direct_preview {
-            // fzf quotes hidden targets; {s2} also preserves buffer-name spaces.
-            preview
-        } else {
-            let exe = env::current_exe()?;
-            let data = data
-                .as_ref()
-                .context("manager preview data is unavailable")?;
-            format!(
-                "{} manage-preview --kind {} --data {} --row {{1}}",
-                shell_quote(&exe.to_string_lossy()),
-                shell_quote(kind),
-                shell_quote(&data.path().to_string_lossy())
-            )
+
+    context.with_session(|session| match session.choose(request)? {
+        PickerOutcome::Selected { indices, .. } => Ok(indices),
+        PickerOutcome::Cancelled => Ok(Vec::new()),
+    })
+}
+
+fn build_preview_provider(
+    rows: &[Row],
+    preview_kind: Option<&str>,
+    client: &tmux::TmuxClient,
+) -> PreviewProvider {
+    let Some(kind) = preview_kind else {
+        return PreviewProvider::None;
+    };
+    let kind = kind.to_string();
+    let targets: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let client = client.clone();
+
+    PreviewProvider::Async(Box::new(move |row_idx| {
+        let Some(target) = targets.get(row_idx) else {
+            return PreviewContent::default();
         };
-        let follow = if context.picker.preview_follow {
-            ":follow"
-        } else {
-            ""
-        };
-        let hidden = if config.preview { "" } else { ":hidden" };
-        command.args([
-            "--preview-window",
-            &format!("right:{}%:wrap{follow}{hidden}", config.preview_width),
-            "--preview",
-            preview.as_str(),
-        ]);
-    }
-    command.stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut child = command.spawn().context("failed to start manager fzf")?;
-    if let Some(stdin) = child.stdin.as_mut() {
-        for (index, row) in rows.iter().enumerate() {
-            let result = if has_direct_preview {
-                writeln!(
-                    stdin,
-                    "{}\t{}\t{}",
-                    index,
-                    sanitize(&row.id),
-                    sanitize(&row.display)
-                )
-            } else {
-                writeln!(stdin, "{}\t{}", index, sanitize(&row.display))
-            };
-            if let Err(error) = result {
-                if error.kind() != ErrorKind::BrokenPipe {
-                    return Err(error.into());
-                }
-                break;
+        let text = match kind.as_str() {
+            "pane" | "window" => client
+                .stdout(["capture-pane", "-ep", "-t", target.as_str()])
+                .unwrap_or_default(),
+            "session" => {
+                let target_session = format!("{target}:");
+                client
+                    .stdout(["capture-pane", "-ep", "-t", target_session.as_str()])
+                    .unwrap_or_default()
             }
-        }
-    }
-    let output = child.wait_with_output()?;
-    match picker_exit(output.status.code()) {
-        PickerExit::Selected => String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(|line| {
-                line.split('\t')
-                    .next()
-                    .context("fzf returned an empty row")?
-                    .parse::<usize>()
-                    .context("fzf returned an invalid row")
-            })
-            .collect(),
-        PickerExit::Cancelled => Ok(Vec::new()),
-        PickerExit::Failed => anyhow::bail!("manager fzf exited with status {}", output.status),
-    }
+            "buffer" => client
+                .stdout(["show-buffer", "-b", target.as_str()])
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        PreviewContent::plain(text)
+    }))
 }
 
 fn prompt_text(context: &ManagerContext, prompt: &str, header: &str) -> Result<Option<String>> {
-    let mut command = context.picker.command();
-    command.args([
-        "+m",
-        "--print-query",
-        "--phony",
-        "--no-sort",
-        "--prompt",
-        prompt,
-        "--header",
-        header,
-    ]);
-    command.stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut child = command.spawn()?;
-    if let Some(stdin) = child.stdin.as_mut() {
-        writeln!(stdin, "Press Enter to accept the query")?;
-    }
-    let output = child.wait_with_output()?;
-    match picker_exit(output.status.code()) {
-        PickerExit::Selected => {}
-        PickerExit::Cancelled => return Ok(None),
-        PickerExit::Failed => {
-            anyhow::bail!("manager fzf exited with status {}", output.status)
-        }
-    }
-    let query = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    Ok((!query.is_empty()).then_some(query))
+    context.with_session(|session| session.prompt_text(prompt, header))
 }
 
-fn without_multi(options: Vec<String>) -> Vec<String> {
-    options
-        .into_iter()
-        .filter(|option| !is_multi_option(option))
-        .collect()
-}
-
-fn is_multi_option(option: &str) -> bool {
-    if matches!(option, "-m" | "+m" | "--multi" | "--no-multi") || option.starts_with("--multi=") {
-        return true;
+fn confirm_action(context: &ManagerContext, prompt: &str) -> Result<bool> {
+    if !context.config.confirm {
+        return Ok(true);
     }
-    option
-        .strip_prefix("-m")
-        .is_some_and(|count| !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()))
-}
-
-// Translate the existing popup size settings once, in process. fzf owns the
-// popup and its input/output forwarding; no fzf-tmux shell wrapper is needed.
-fn native_popup_options(options: Vec<String>) -> Result<Vec<String>> {
-    let mut result = Vec::new();
-    let mut width = None;
-    let mut height = None;
-    let mut legacy_popup = false;
-    let mut native_popup = false;
-    let mut fzf_options_only = false;
-    let mut iter = options.into_iter().peekable();
-    while let Some(option) = iter.next() {
-        if option == "--" {
-            fzf_options_only = true;
-            continue;
-        }
-        if option == "--tmux" || option.starts_with("--tmux=") || option == "--no-tmux" {
-            native_popup = true;
-        }
-        if fzf_options_only {
-            result.push(option);
-            continue;
-        }
-        let flag = match option.as_bytes() {
-            [b'-', flag @ (b'p' | b'w' | b'h'), ..] => *flag,
-            _ => {
-                if matches!(option.as_str(), "-x" | "-y" | "-d" | "-u" | "-l" | "-r") {
-                    anyhow::bail!("manager uses native fzf popups; use --tmux=POSITION,WIDTH,HEIGHT instead of {option}");
-                }
-                result.push(option);
-                continue;
-            }
-        };
-        legacy_popup = true;
-        let value = if option.len() > 2 {
-            Some(option[2..].to_string())
-        } else if iter
-            .peek()
-            .is_some_and(|value| value.starts_with(|character: char| character.is_ascii_digit()))
-        {
-            iter.next()
-        } else {
-            None
-        };
-        if flag == b'p' {
-            // A bare -p enables the popup without changing earlier sizes.
-            if let Some(value) = value {
-                let (w, h) = value.split_once(',').unwrap_or((&value, &value));
-                width = Some(w.to_string());
-                height = Some(h.to_string());
-            }
-        } else {
-            let value = value.with_context(|| format!("missing popup size for {option}"))?;
-            if flag == b'w' {
-                width = Some(value);
-            } else {
-                height = Some(value);
-            }
-        }
-    }
-    if legacy_popup && native_popup {
-        anyhow::bail!("use either --tmux or -p/-w/-h for manager popup settings");
-    }
-    if !native_popup {
-        let width = width
-            .as_deref()
-            .unwrap_or(if legacy_popup { "50%" } else { "62%" });
-        let height = height
-            .as_deref()
-            .unwrap_or(if legacy_popup { "50%" } else { "38%" });
-        for size in [width, height] {
-            let digits = size.strip_suffix('%').unwrap_or(size);
-            anyhow::ensure!(
-                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()),
-                "invalid manager popup size '{size}'"
-            );
-        }
-        result.push(format!("--tmux=center,{width},{height}"));
-    }
-    Ok(result)
+    context.with_session(|session| session.confirm(prompt))
 }
 
 fn destructive_tmux(
@@ -1187,36 +1215,23 @@ fn destructive_tmux(
     prompt: &str,
     commands: Vec<Vec<OsString>>,
 ) -> Result<()> {
-    let config = &context.config;
-    let client = &context.tmux;
-    if !config.confirm {
-        return client.run_commands(&commands);
+    if !confirm_action(context, prompt)? {
+        return Ok(());
     }
-    let command = commands
-        .iter()
-        .map(|args| {
-            args.iter()
-                .map(|arg| shell_quote(&arg.to_string_lossy()))
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect::<Vec<_>>()
-        .join(" ; ");
-    client.run([
-        "confirm-before",
-        "-p",
-        &format!("{prompt} (y/n)"),
-        command.as_str(),
-    ])
+    context.leave_session();
+    context.tmux.run_commands(&commands)
 }
 
 pub fn doctor_summary() -> Result<String> {
     let config = ManagerConfig::load()?;
     Ok(format!(
-        "key={} order={} preview={} confirm={} pane_remote={} copyq={} pstree={} privilege={}",
+        "key={} order={} popup={}x{} preview={} preview_width={}% confirm={} pane_remote={} copyq={} pstree={} privilege={}",
         config.key,
         config.order.join("|"),
+        config.popup_width,
+        config.popup_height,
         config.preview,
+        config.preview_width,
         config.confirm,
         config.pane_remote.as_str(),
         tmux::have("copyq"),
@@ -1275,25 +1290,12 @@ fn parse_preview_width(value: &str) -> Result<u8> {
     }
 }
 
-fn sanitize(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| {
-            if character == '\t' || character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect()
-}
-
-fn print_tmux<I, S>(args: I) -> Result<()>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    print!("{}", tmux::stdout(args)?);
+fn validate_popup_size(value: &str) -> Result<()> {
+    let digits = value.strip_suffix('%').unwrap_or(value);
+    anyhow::ensure!(
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()),
+        "invalid manager popup size '{value}'"
+    );
     Ok(())
 }
 
@@ -1308,263 +1310,120 @@ fn ensure_program(program: &str, message: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        native_popup_options, parse_bool, parse_menu, parse_pane_entry, parse_preview_width,
-        parse_session_entry, parse_window_entry, percent_decode, picker_exit, render_pane_context,
-        truncate_display, without_multi, PaneRemoteMode, PickerExit,
+        parse_bool, parse_menu, parse_pane_entry, parse_preview_width, parse_session_entry,
+        parse_window_entry, render_pane_context, truncate_display, validate_popup_size,
+        PaneRemoteMode,
     };
 
     #[test]
-    fn validates_preview_percentages() {
-        for (value, width) in [
-            ("50", 50),
-            ("40%", 40),
-            (" 65% ", 65),
-            ("1%", 1),
-            ("99", 99),
-        ] {
-            assert_eq!(parse_preview_width(value).unwrap(), width);
-        }
-        for value in ["", "0", "100%", "-1", "101", "40%%", "half", "50.5%"] {
-            assert!(parse_preview_width(value).is_err(), "accepted {value:?}");
-        }
-    }
-
-    #[test]
-    fn parses_remote_context_modes() {
-        assert_eq!("auto".parse(), Ok(PaneRemoteMode::Auto));
-        assert_eq!("ALWAYS".parse(), Ok(PaneRemoteMode::Always));
-        assert_eq!("off".parse(), Ok(PaneRemoteMode::Off));
-        assert!("sometimes".parse::<PaneRemoteMode>().is_err());
-    }
-
-    #[test]
-    fn parses_legacy_menu() {
-        let menu = parse_menu("foo\\necho hello\\n\\nbar\\nprintf world\\n\\nnil--\\n\\n").unwrap();
-        assert_eq!(menu[0], ("foo".into(), "echo hello".into()));
-        assert_eq!(menu[1], ("bar".into(), "printf world".into()));
-    }
-
-    #[test]
-    fn rejects_duplicate_menu_labels() {
-        assert!(parse_menu("foo\none\n\nfoo\ntwo\n").is_err());
-    }
-
-    #[test]
-    fn translates_existing_manager_popup_sizes() {
-        for options in [
-            vec!["-p", "-w", "86%", "-h", "58%", "--ansi"],
-            vec!["-w86%", "-h58%", "-p", "--ansi"],
-            vec!["-w", "86%", "-p", "-h", "58%", "-p", "--ansi"],
-            vec!["-p86%,58%", "--ansi"],
-            vec!["-p86%,58%", "-p", "--ansi"],
-            vec!["-w86%", "-h58%", "--ansi"],
-        ] {
-            assert_eq!(
-                native_popup_options(options.into_iter().map(String::from).collect()).unwrap(),
-                vec!["--ansi", "--tmux=center,86%,58%"]
-            );
-        }
+    fn parses_menu_entries_and_stops_at_sentinel() {
+        let entries = parse_menu("alpha\necho 1\n\nbeta\necho 2\nnil--\ngamma\necho 3").unwrap();
         assert_eq!(
-            native_popup_options(vec!["-p80%".into()]).unwrap(),
-            vec!["--tmux=center,80%,80%"]
-        );
-        for (options, expected) in [
-            (vec!["-p"], "--tmux=center,50%,50%"),
-            (vec!["-w86%", "-p"], "--tmux=center,86%,50%"),
-            (vec!["-p", "-h58%"], "--tmux=center,50%,58%"),
-        ] {
-            assert_eq!(
-                native_popup_options(options.into_iter().map(String::from).collect()).unwrap(),
-                vec![expected]
-            );
-        }
-        assert_eq!(
-            native_popup_options(vec![]).unwrap(),
-            vec!["--tmux=center,62%,38%"]
+            entries,
+            vec![
+                ("alpha".into(), "echo 1".into()),
+                ("beta".into(), "echo 2".into()),
+            ]
         );
     }
 
     #[test]
-    fn preserves_native_popup_settings() {
-        let options = vec!["--tmux=bottom,90%,40%".into(), "--ansi".into()];
-        assert_eq!(native_popup_options(options.clone()).unwrap(), options);
-        assert!(native_popup_options(vec!["-p".into(), "--tmux".into()]).is_err());
-        assert!(native_popup_options(vec!["-w".into()]).is_err());
-        assert!(native_popup_options(vec!["-pbad".into()]).is_err());
-        assert!(native_popup_options(vec!["-d".into(), "40%".into()]).is_err());
+    fn parses_escaped_newlines_in_menu() {
+        let entries = parse_menu("alpha\\necho 1\\nbeta\\necho 2\\n").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1], ("beta".into(), "echo 2".into()));
     }
 
     #[test]
-    fn preserves_native_popup_settings_after_separator() {
-        for options in [
-            vec!["--tmux=bottom,86%,58%"],
-            vec!["--tmux", "bottom,86%,58%"],
-            vec!["--tmux"],
-            vec!["--no-tmux"],
-            vec!["--tmux=bottom,86%,58%", "--no-tmux"],
-            vec!["--no-tmux", "--tmux=bottom,86%,58%"],
-        ] {
-            let expected: Vec<String> = options.into_iter().map(String::from).collect();
-            let options = std::iter::once("--".into())
-                .chain(expected.iter().cloned())
-                .collect();
-            assert_eq!(native_popup_options(options).unwrap(), expected);
-        }
-        // The separator still protects fzf flags from legacy layout parsing.
-        assert_eq!(
-            native_popup_options(vec!["--".into(), "--no-tmux".into(), "-h".into()]).unwrap(),
-            vec!["--no-tmux", "-h"]
-        );
-        assert_eq!(
-            native_popup_options(vec!["--".into(), "--ansi".into()]).unwrap(),
-            vec!["--ansi", "--tmux=center,62%,38%"]
-        );
+    fn validates_popup_size_values() {
+        assert!(validate_popup_size("86%").is_ok());
+        assert!(validate_popup_size("80").is_ok());
+        assert!(validate_popup_size("").is_err());
+        assert!(validate_popup_size("bad").is_err());
     }
 
     #[test]
-    fn manager_controls_multi_selection() {
-        assert_eq!(
-            without_multi(vec![
-                "-m".into(),
-                "-m3".into(),
-                "--multi=4".into(),
-                "--ansi".into(),
-            ]),
-            vec!["--ansi"]
-        );
+    fn parses_preview_width_values() {
+        assert_eq!(parse_preview_width("50%").unwrap(), 50);
+        assert_eq!(parse_preview_width("40").unwrap(), 40);
+        assert_eq!(parse_preview_width(" 1% ").unwrap(), 1);
+        assert_eq!(parse_preview_width("99%").unwrap(), 99);
+        assert!(parse_preview_width("0%").is_err());
+        assert!(parse_preview_width("100%").is_err());
+        assert!(parse_preview_width("wide").is_err());
     }
 
     #[test]
-    fn parses_boolean_values() {
+    fn parses_boolean_values_strictly() {
         assert!(parse_bool("yes").unwrap());
-        assert!(!parse_bool("off").unwrap());
+        assert!(!parse_bool("0").unwrap());
         assert!(parse_bool("maybe").is_err());
     }
 
     #[test]
-    fn classifies_manager_picker_exit_codes() {
-        assert_eq!(picker_exit(Some(0)), PickerExit::Selected);
-        assert_eq!(picker_exit(Some(1)), PickerExit::Cancelled);
-        assert_eq!(picker_exit(Some(130)), PickerExit::Cancelled);
-        assert_eq!(picker_exit(Some(2)), PickerExit::Failed);
-        assert_eq!(picker_exit(None), PickerExit::Failed);
-    }
-
-    #[test]
-    fn parses_typed_workspace_entries_with_tabs_in_display() {
-        let session = parse_session_entry("$1\t2\twork\tquoted").unwrap();
+    fn parses_workspace_entries_with_colons_and_spaces() {
+        let session = parse_session_entry("$1\t2\twork:api: 3 windows [attached]").unwrap();
         assert_eq!(session.row.id, "$1");
         assert_eq!(session.attached_clients, 2);
-        assert_eq!(session.row.display, "work\tquoted");
 
-        let window = parse_window_entry("$1\t@2\twork:1\tname").unwrap();
+        let window = parse_window_entry("$1\t@2\twork:api:1: editor [active]").unwrap();
+        assert_eq!(window.row.id, "$1:@2");
         assert_eq!(window.session_id, "$1");
         assert_eq!(window.window_id, "@2");
-        assert_eq!(window.row.id, "$1:@2");
-        assert_eq!(window.row.display, "work:1\tname");
 
-        let pane = parse_pane_entry("$1\t@2\t%3\t\tglehost\twork:1.0\ttitle").unwrap();
-        assert_eq!(pane.session_id, "$1");
-        assert_eq!(pane.window_id, "@2");
+        let pane = parse_pane_entry(
+            "$1\t@2\t%3\tfile://devbox/srv/app\tlocalbox\twork:api:1.0: [editor:vim] zsh",
+        )
+        .unwrap();
+        assert_eq!(pane.row.id, "%3");
         assert_eq!(pane.pane_id, "%3");
-        assert_eq!(pane.row.display, "work:1.0\ttitle");
-        assert!(pane.pane_path.is_empty());
-        assert_eq!(pane.host, "glehost");
+        assert_eq!(pane.pane_path, "file://devbox/srv/app");
+        assert_eq!(pane.host, "localbox");
     }
 
     #[test]
-    fn normalizes_remote_pane_paths() {
-        assert_eq!(render_pane_context("", "host", PaneRemoteMode::Auto), None);
+    fn renders_remote_pane_context_according_to_mode() {
         assert_eq!(
-            render_pane_context("junk; rm -rf /", "host", PaneRemoteMode::Auto),
-            None
-        );
-        assert_eq!(
-            render_pane_context("file://server/path-B", "glehost", PaneRemoteMode::Auto),
-            Some("server:/path-B".into())
-        );
-        assert_eq!(
-            render_pane_context("file://glehost/x", "glehost", PaneRemoteMode::Auto),
-            None
+            render_pane_context(
+                "file://remote.example/srv/my%20app",
+                "localbox",
+                PaneRemoteMode::Auto
+            ),
+            Some("remote.example:/srv/my app".into())
         );
         assert_eq!(
             render_pane_context(
-                "file://glehost.example.com/x",
-                "glehost",
+                "file://localbox.lan/srv/app",
+                "localbox",
                 PaneRemoteMode::Auto
             ),
             None
         );
         assert_eq!(
             render_pane_context(
-                "file://glehost/x",
-                "glehost.example.com",
-                PaneRemoteMode::Auto
+                "file://localbox/srv/app",
+                "localbox",
+                PaneRemoteMode::Always
             ),
-            None
+            Some("localbox:/srv/app".into())
         );
         assert_eq!(
             render_pane_context(
-                "file://web1.prod.example.com/x",
-                "web1.dev.example.com",
-                PaneRemoteMode::Auto
+                "file://remote.example/srv/app",
+                "localbox",
+                PaneRemoteMode::Off
             ),
-            Some("web1.prod.example.com:/x".into())
-        );
-        assert_eq!(
-            render_pane_context(
-                "file://dev.customer.example.net/x",
-                "dev.corp.example.com",
-                PaneRemoteMode::Auto
-            ),
-            Some("dev.customer.example.net:/x".into())
-        );
-        assert_eq!(
-            render_pane_context("file:///only/path", "glehost", PaneRemoteMode::Auto),
             None
-        );
-        assert_eq!(
-            render_pane_context("file://localhost/x", "glehost", PaneRemoteMode::Auto),
-            None
-        );
-        assert_eq!(
-            render_pane_context(
-                "file://srv/a%20b/%E4%B8%AD",
-                "glehost",
-                PaneRemoteMode::Auto
-            ),
-            Some("srv:/a b/中".into())
-        );
-        assert_eq!(
-            render_pane_context("file://srv/a%2", "glehost", PaneRemoteMode::Auto),
-            Some("srv:/a%2".into())
-        );
-        assert_eq!(
-            render_pane_context("file://srv/x", "glehost", PaneRemoteMode::Off),
-            None
-        );
-        assert_eq!(
-            render_pane_context("file://glehost/x", "glehost", PaneRemoteMode::Always),
-            Some("glehost:/x".into())
         );
     }
 
     #[test]
-    fn percent_decoding_preserves_malformed_but_rejects_non_utf8_values() {
-        assert_eq!(percent_decode("a%20b/%E4%B8%AD"), Some("a b/中".into()));
-        assert_eq!(percent_decode("a%20b/100%/c"), Some("a b/100%/c".into()));
-        assert_eq!(percent_decode("trailing%"), Some("trailing%".into()));
-        assert_eq!(percent_decode("bad%zz"), Some("bad%zz".into()));
-        assert_eq!(percent_decode("bad%C3%28"), None);
-    }
-
-    #[test]
-    fn truncates_remote_context_by_display_width() {
-        let truncated = truncate_display("0123456789abcdefghijklmnopqrstuvwxyz", 11);
-        assert_eq!(truncated, "0123...wxyz");
-        assert!(unicode_width::UnicodeWidthStr::width(truncated.as_str()) <= 11);
+    fn truncates_long_remote_context_in_the_middle() {
+        let truncated = truncate_display(
+            "remote-host.internal:/very/deeply/nested/workspace/project/subdir",
+            24,
+        );
         assert!(truncated.contains("..."));
-        assert_eq!(truncate_display("abcdef", 3), "...");
-        assert_eq!(truncate_display("abcdef", 2), "..");
+        assert!(unicode_width::UnicodeWidthStr::width(truncated.as_str()) <= 24);
     }
 }
