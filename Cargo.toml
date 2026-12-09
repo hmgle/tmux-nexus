@@ -1,6 +1,6 @@
 [package]
 name = "tmux-nexus"
-version = "0.9.1"
+version = "0.10.0"
 edition = "2021"
 license = "MIT"
 description = "Unified tmux search, motion, and workspace management"
@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
+nucleo-matcher = "0.3"
 rayon = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

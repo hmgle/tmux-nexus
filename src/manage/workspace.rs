@@ -5,7 +5,6 @@ use super::{
     resolve_action, rows, selected_rows, session_entries, window_entries, ManagerContext,
     PaneEntry, PaneSnapshot, Row, SessionEntry, WindowEntry,
 };
-use crate::tmux;
 
 pub(super) fn run_session(action: Option<&str>, context: &ManagerContext) -> Result<()> {
     let config = &context.config;
@@ -22,8 +21,17 @@ pub(super) fn run_session(action: Option<&str>, context: &ManagerContext) -> Res
         }
         return Ok(());
     }
-    let mut sessions = session_entries(config)?;
-    let current = tmux::try_stdout(["display-message", "-p", "#{session_id}"]).unwrap_or_default();
+    let mut sessions = session_entries(config, &context.tmux)?;
+    let current = if let Some(pane) = context.origin_pane.as_deref() {
+        context
+            .tmux
+            .try_stdout(["display-message", "-p", "-t", pane, "#{session_id}"])
+    } else {
+        context
+            .tmux
+            .try_stdout(["display-message", "-p", "#{session_id}"])
+    }
+    .unwrap_or_default();
     if action == "switch" && !config.switch_current {
         sessions.retain(|session| session.row.id != current);
     }
@@ -96,10 +104,20 @@ pub(super) fn run_window(action: Option<&str>, context: &ManagerContext) -> Resu
     if action.is_empty() {
         return Ok(());
     }
-    let mut windows = window_entries(config)?;
-    let current = context
-        .tmux
-        .stdout(["display-message", "-p", "#{session_id}\t#{window_id}"])?;
+    let mut windows = window_entries(config, &context.tmux)?;
+    let current = if let Some(pane) = context.origin_pane.as_deref() {
+        context.tmux.stdout([
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{session_id}\t#{window_id}",
+        ])?
+    } else {
+        context
+            .tmux
+            .stdout(["display-message", "-p", "#{session_id}\t#{window_id}"])?
+    };
     let (current_session, current_window) = current
         .trim_end()
         .split_once('\t')
@@ -122,7 +140,7 @@ pub(super) fn run_window(action: Option<&str>, context: &ManagerContext) -> Resu
             } else {
                 "move-window"
             };
-            tmux::run([
+            context.tmux.run([
                 command_name,
                 "-a",
                 "-s",
@@ -241,7 +259,12 @@ pub(super) fn run_pane(action: Option<&str>, context: &ManagerContext) -> Result
         )?
         .first()
         {
-            tmux::run(["select-layout", layout.id.as_str()])?;
+            let mut args = vec!["select-layout"];
+            if let Some(pane) = context.origin_pane.as_deref() {
+                args.extend(["-t", pane]);
+            }
+            args.push(layout.id.as_str());
+            context.tmux.run(args)?;
         }
         return Ok(());
     }
@@ -252,7 +275,7 @@ pub(super) fn run_pane(action: Option<&str>, context: &ManagerContext) -> Result
         mut panes,
         current_session,
         current_pane,
-    } = pane_snapshot(config, &context.tmux)?;
+    } = pane_snapshot(context)?;
     if action == "join" || (action == "switch" && !config.switch_current) {
         panes.retain(|pane| pane.pane_id != current_pane);
     }
@@ -382,5 +405,10 @@ fn resize_pane(context: &ManagerContext) -> Result<()> {
         "up" => "-U",
         _ => "-D",
     };
-    tmux::run(["resize-pane", flag, size.id.as_str()])
+    let mut args = vec!["resize-pane"];
+    if let Some(pane) = context.origin_pane.as_deref() {
+        args.extend(["-t", pane]);
+    }
+    args.extend([flag, size.id.as_str()]);
+    context.tmux.run(args)
 }

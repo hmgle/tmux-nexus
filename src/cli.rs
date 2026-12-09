@@ -1,18 +1,26 @@
 use std::{
+    env,
     ffi::OsString,
     fs::File,
     io::{self, BufWriter, Write},
     path::PathBuf,
+    sync::{mpsc, Arc, OnceLock},
+    thread,
 };
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use tempfile::Builder;
 
 use crate::{
     action, capture,
     config::{Config, ConfigOverrides},
-    fzf, index, manage, motion, preview, search, tmux,
+    index::{self, SearchIndex},
+    manage, motion,
+    picker::{
+        preview::PreviewProvider, reexec_in_popup_if_needed, terminal::stdin_is_tty, ItemSource,
+        PickerItem, PickerOutcome, PickerRequest, PickerSession, PopupGeometry, PreviewContent,
+    },
+    preview, search, tmux,
     types::{ActionKind, CaseMode, Scope, SearchMode},
 };
 
@@ -35,8 +43,6 @@ enum Command {
     Action(ActionArgs),
     Motion(motion::MotionArgs),
     Manage(manage::ManageArgs),
-    #[command(hide = true)]
-    ManagePreview(manage::PreviewArgs),
     Doctor,
 }
 
@@ -76,6 +82,10 @@ struct SearchArgs {
     query_option: Option<String>,
     #[arg(long = "require-query", hide = true)]
     require_query: bool,
+    #[arg(long = "in-popup", hide = true)]
+    in_popup: bool,
+    #[arg(long = "origin-pane", hide = true)]
+    origin_pane: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Args)]
@@ -106,10 +116,6 @@ struct PreviewArgs {
     index: Option<PathBuf>,
     #[arg(long = "record-id")]
     record_id: Option<usize>,
-    #[arg(long = "pane-index", hide = true)]
-    pane_index: Option<usize>,
-    #[arg(long = "line-index", hide = true)]
-    line_index: Option<usize>,
     #[arg(long = "query")]
     query: Option<String>,
     #[arg(value_name = "LEGACY_RECORD")]
@@ -163,6 +169,66 @@ impl SearchArgs {
                 .or_else(|| self.literal.then_some(SearchMode::Literal)),
         }
     }
+
+    fn popup_forward_args(
+        &self,
+        resolved_query: Option<&str>,
+        origin_pane: Option<&str>,
+    ) -> Vec<OsString> {
+        let mut out: Vec<OsString> = vec!["search".into()];
+        if let Some(q) = resolved_query {
+            out.push(format!("--query={q}").into());
+        }
+        if let Some(origin) = origin_pane {
+            out.push("--origin-pane".into());
+            out.push(origin.into());
+        }
+        if let Some(scope) = self.scope {
+            out.push("--scope".into());
+            out.push(scope.to_string().into());
+        }
+        if let Some(act) = self.action {
+            out.push("--action".into());
+            out.push(act.to_string().into());
+        }
+        if let Some(case_mode) = self.case_mode {
+            out.push("--case".into());
+            out.push(case_mode.to_string().into());
+        }
+        if self.no_history {
+            out.push("--no-history".into());
+        }
+        if self.history {
+            out.push("--history".into());
+        }
+        if let Some(lines) = self.history_lines {
+            out.push("--history-lines".into());
+            out.push(lines.to_string().into());
+        }
+        if self.no_join {
+            out.push("--no-join".into());
+        }
+        if self.no_skip_blank {
+            out.push("--no-skip-blank".into());
+        }
+        if let Some(target) = self.target_pane.as_deref() {
+            out.push("--target".into());
+            out.push(target.into());
+        }
+        if self.print {
+            out.push("--print".into());
+        }
+        if self.regex {
+            out.push("--regex".into());
+        }
+        if self.literal {
+            out.push("--literal".into());
+        }
+        if self.no_preview {
+            out.push("--no-preview".into());
+        }
+        out
+    }
 }
 
 impl CaptureArgs {
@@ -191,7 +257,6 @@ pub fn run() -> Result<()> {
         Command::Action(args) => run_action(args),
         Command::Motion(args) => run_motion(args),
         Command::Manage(args) => manage::run(args),
-        Command::ManagePreview(args) => manage::preview(args),
         Command::Doctor => run_doctor(),
     }
 }
@@ -206,21 +271,23 @@ fn normalize_args() -> Vec<OsString> {
     let first = args[1].to_string_lossy();
     let known = matches!(
         first.as_ref(),
-        "search"
-            | "capture"
-            | "preview"
-            | "action"
-            | "motion"
-            | "manage"
-            | "manage-preview"
-            | "doctor"
-            | "help"
+        "search" | "capture" | "preview" | "action" | "motion" | "manage" | "doctor" | "help"
     );
     let root_flag = matches!(first.as_ref(), "-h" | "--help" | "-V" | "--version");
     if !known && !root_flag {
         args.insert(1, "search".into());
     }
     args
+}
+
+pub fn run_search_in_session(
+    session: &mut PickerSession,
+    origin_pane: Option<&str>,
+    popup_pane: Option<&str>,
+) -> Result<()> {
+    ensure_tmux()?;
+    let config = Config::load(&ConfigOverrides::default())?;
+    run_interactive_search(session, &config, None, None, origin_pane, popup_pane)
 }
 
 fn run_search(args: SearchArgs) -> Result<()> {
@@ -230,40 +297,217 @@ fn run_search(args: SearchArgs) -> Result<()> {
     if args.require_query && query.is_none() {
         return Ok(());
     }
-    let index = capture::build_index(&config, args.target_pane.as_deref())?;
 
-    if index.records.is_empty() {
-        tmux::display_message("tmux-nexus: no pane content to search");
-        return Ok(());
-    }
-
-    let record_ids = search::filter_record_ids(&index, query.as_deref(), &config)?;
-    if record_ids.is_empty() {
-        let msg = query
-            .as_deref()
-            .map(|query| format!("tmux-nexus: no matches for '{query}'"))
-            .unwrap_or_else(|| "tmux-nexus: no matches".to_string());
-        tmux::display_message(&msg);
-        return Ok(());
-    }
-
+    // Non-interactive `--print` with query does not open a TUI or popup.
     if config.default_action == ActionKind::Print && query.is_some() {
+        let index = capture::build_index(&config, args.target_pane.as_deref())?;
+        if index.records.is_empty() {
+            tmux::display_message("tmux-nexus: no pane content to search");
+            return Ok(());
+        }
+        let record_ids = search::filter_record_ids(&index, query.as_deref(), &config)?;
+        if record_ids.is_empty() {
+            let msg = query
+                .as_deref()
+                .map(|query| format!("tmux-nexus: no matches for '{query}'"))
+                .unwrap_or_else(|| "tmux-nexus: no matches".to_string());
+            tmux::display_message(&msg);
+            return Ok(());
+        }
         for record_id in record_ids {
             action::execute(&index, record_id, ActionKind::Print, &config)?;
         }
         return Ok(());
     }
 
-    ensure_fzf()?;
-    let preview_dir = Builder::new().prefix("tnx_preview.").tempdir()?;
-    if config.preview {
-        index.save_preview_panes(preview_dir.path())?;
+    // If invoked non-interactively inside tmux (e.g. via `run-shell` or `search-prompt.sh`),
+    // re-exec inside a tmux `display-popup -E`.
+    if !args.in_popup && !stdin_is_tty() && env::var_os("TMUX").is_some() {
+        let client = tmux::TmuxClient::from_env()?;
+        if let Some(target) = args.target_pane.as_deref() {
+            let panes = client.stdout(["list-panes", "-a", "-F", "#{pane_id}"])?;
+            if !panes.lines().any(|id| id == target) {
+                tmux::display_message("tmux-nexus: no pane content to search");
+                return Ok(());
+            }
+        }
+        let origin = args
+            .origin_pane
+            .clone()
+            .or_else(|| env::var("TMUX_PANE").ok().filter(|v| !v.is_empty()))
+            .or_else(|| client.try_stdout(["display-message", "-p", "#{pane_id}"]));
+        let geom = PopupGeometry::centered(&config.popup_width, &config.popup_height)
+            .with_title(" tmux-nexus search ");
+        let forward = args.popup_forward_args(query.as_deref(), origin.as_deref());
+        if reexec_in_popup_if_needed(args.in_popup, &geom, &forward, &client)? {
+            return Ok(());
+        }
     }
-    let picked = fzf::run_picker(&index, &record_ids, &config, preview_dir.path())?;
-    for record_id in picked.record_ids {
-        action::execute(&index, record_id, picked.action, &config)?;
+
+    let origin_pane = args
+        .origin_pane
+        .clone()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            args.in_popup
+                .then(|| tmux::show_option("@tnx_origin_pane"))
+                .flatten()
+        });
+    let popup_pane = if args.in_popup {
+        env::var("TMUX_PANE")
+            .ok()
+            .filter(|id| !id.is_empty() && origin_pane.as_deref() != Some(id.as_str()))
+    } else {
+        None
+    };
+
+    let mut session = PickerSession::enter()?;
+    let res = run_interactive_search(
+        &mut session,
+        &config,
+        query.as_deref(),
+        args.target_pane
+            .as_deref()
+            .or(if config.scope == Scope::Pane {
+                origin_pane.as_deref()
+            } else {
+                None
+            }),
+        origin_pane.as_deref(),
+        popup_pane.as_deref(),
+    );
+    session.leave();
+    res
+}
+
+fn run_interactive_search(
+    session: &mut PickerSession,
+    config: &Config,
+    query: Option<&str>,
+    target_pane: Option<&str>,
+    origin_pane: Option<&str>,
+    popup_pane: Option<&str>,
+) -> Result<()> {
+    let index_cell: Arc<OnceLock<SearchIndex>> = Arc::new(OnceLock::new());
+    let empty_reason: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
+
+    let worker_index = Arc::clone(&index_cell);
+    let worker_reason = Arc::clone(&empty_reason);
+    let worker_config = config.clone();
+    let worker_query = query.map(ToOwned::to_owned);
+    let worker_target = target_pane.map(ToOwned::to_owned);
+    let worker_exclude = popup_pane.map(ToOwned::to_owned);
+
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let result = (|| -> Result<Vec<PickerItem>> {
+            let index = capture::build_index_excluding(
+                &worker_config,
+                worker_target.as_deref(),
+                worker_exclude.as_deref(),
+            )?;
+            if index.records.is_empty() {
+                let _ = worker_reason.set("tmux-nexus: no pane content to search".to_string());
+                return Ok(Vec::new());
+            }
+            let record_ids =
+                search::filter_record_ids(&index, worker_query.as_deref(), &worker_config)?;
+            if record_ids.is_empty() {
+                let msg = worker_query
+                    .as_deref()
+                    .map(|q| format!("tmux-nexus: no matches for '{q}'"))
+                    .unwrap_or_else(|| "tmux-nexus: no matches".to_string());
+                let _ = worker_reason.set(msg);
+                return Ok(Vec::new());
+            }
+            let items: Vec<PickerItem> = record_ids
+                .into_iter()
+                .filter_map(|record_id| build_search_item(&index, record_id))
+                .collect();
+            let _ = worker_index.set(index);
+            Ok(items)
+        })();
+        let _ = tx.send(result);
+    });
+
+    let preview_index = Arc::clone(&index_cell);
+    let preview_provider = if config.preview {
+        PreviewProvider::Sync(Box::new(move |record_id| {
+            let Some(index) = preview_index.get() else {
+                return PreviewContent::default();
+            };
+            let Some(record) = index.record(record_id) else {
+                return PreviewContent::plain("(record not found)");
+            };
+            let Some(pane) = index.pane_for(record) else {
+                return PreviewContent::plain("(pane not found)");
+            };
+            preview::format_pane_preview_content(pane, record.line_index)
+        }))
+    } else {
+        PreviewProvider::None
+    };
+
+    let header = format!(
+        "TAB multi | Enter={} | Ctrl-Y copy | Ctrl-S send | Ctrl-P print | ESC cancel | scope={}",
+        config.default_action.to_string().to_ascii_uppercase(),
+        config.scope
+    );
+
+    let outcome = session.choose(PickerRequest {
+        prompt: "history> ".to_string(),
+        header,
+        multi: true,
+        preview_visible: config.preview,
+        preview_width: config.preview_width,
+        preview_follow: false,
+        expect_ctrl_keys: vec!['y', 's', 'p'],
+        exit_if_empty: true,
+        items: ItemSource::Async(rx),
+        preview: preview_provider,
+    })?;
+
+    if let Some(msg) = empty_reason.get() {
+        session.leave();
+        tmux::display_message(msg);
+        return Ok(());
+    }
+
+    let PickerOutcome::Selected { ctrl_key, indices } = outcome else {
+        return Ok(());
+    };
+
+    let Some(index) = index_cell.get() else {
+        return Ok(());
+    };
+
+    let selected_action = match ctrl_key {
+        Some('y') => ActionKind::Copy,
+        Some('s') => ActionKind::Send,
+        Some('p') => ActionKind::Print,
+        _ => config.default_action,
+    };
+
+    session.leave();
+    for record_id in indices {
+        action::execute_with_origin(index, record_id, selected_action, config, origin_pane)?;
     }
     Ok(())
+}
+
+fn build_search_item(index: &SearchIndex, record_id: usize) -> Option<PickerItem> {
+    let record = index.record(record_id)?;
+    let pane = index.pane_for(record)?;
+    let text = index.text_for(record)?;
+    let display = format!(
+        "{} {} {} {} {}",
+        pane.location(),
+        pane.command,
+        pane.window_name,
+        record.raw_line_no(),
+        text
+    );
+    Some(PickerItem::new(record_id, display))
 }
 
 fn run_capture(args: CaptureArgs) -> Result<()> {
@@ -287,13 +531,6 @@ fn run_capture(args: CaptureArgs) -> Result<()> {
 }
 
 fn run_preview(args: PreviewArgs) -> Result<()> {
-    if let (Some(index_path), Some(pane_index), Some(line_index)) =
-        (args.index.as_ref(), args.pane_index, args.line_index)
-    {
-        let pane = index::SearchIndex::load_preview_pane(index_path, pane_index)?;
-        return preview::print_pane_preview(&pane, line_index);
-    }
-
     if let (Some(index_path), Some(record_id)) = (args.index.as_ref(), args.record_id) {
         let index = index::SearchIndex::load(index_path)?;
         return preview::print_index_preview(&index, record_id, args.query.as_deref());
@@ -360,20 +597,19 @@ fn run_motion(args: motion::MotionArgs) -> Result<()> {
 fn run_doctor() -> Result<()> {
     println!("tnx {}", env!("CARGO_PKG_VERSION"));
     println!("tmux: {}", describe_program("tmux", &["-V"], true));
-    println!("fzf: {}", describe_program("fzf", &["--version"], true));
-    println!(
-        "fzf-tmux: {}",
-        describe_program("fzf-tmux", &["--help"], false)
-    );
+    println!("picker: native (nucleo-matcher, zero fzf dependency)");
     println!("rg: {}", describe_program("rg", &["--version"], false));
     println!("clipboard: {}", clipboard_status());
     let config = Config::load(&ConfigOverrides::default())?;
     println!(
-        "config: key={} scope={} action={} preview={} prompt_query={} history={} history_lines={} join_wraps={}",
+        "config: key={} scope={} action={} popup={}x{} preview={} preview_width={}% prompt_query={} history={} history_lines={} join_wraps={}",
         config.launch_key,
         config.scope,
         config.default_action,
+        config.popup_width,
+        config.popup_height,
         config.preview,
+        config.preview_width,
         config.prompt_query,
         config.include_history,
         config
@@ -424,14 +660,6 @@ fn ensure_tmux() -> Result<()> {
         Ok(())
     } else {
         anyhow::bail!("tmux is not installed or not in PATH")
-    }
-}
-
-fn ensure_fzf() -> Result<()> {
-    if tmux::have("fzf") {
-        Ok(())
-    } else {
-        anyhow::bail!("fzf is required for interactive search")
     }
 }
 

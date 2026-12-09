@@ -2,7 +2,7 @@
 
 set -euo pipefail
 unset TMUX TMUX_PANE
-unset TNX_MANAGER_PREVIEW_WIDTH
+unset TNX_MANAGER_PREVIEW_WIDTH TNX_MANAGER_POPUP_WIDTH TNX_MANAGER_POPUP_HEIGHT
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${TNX_BIN:-$ROOT/target/debug/tnx}"
@@ -17,31 +17,15 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$TMP/bin"
-cat > "$TMP/bin/fzf" <<'EOF'
+# Failing stubs prove zero runtime dependency on fzf or fzf-tmux.
+for tool in fzf fzf-tmux; do
+    cat > "$TMP/bin/$tool" <<EOF
 #!/usr/bin/env bash
-set -euo pipefail
-if [ -n "${TNX_TEST_FZF_ARGS:-}" ]; then
-    printf '%s\n' "$@" > "$TNX_TEST_FZF_ARGS"
-fi
-input="$(cat)"
-if [ -n "${TNX_TEST_FZF_EXIT:-}" ]; then
-    exit "$TNX_TEST_FZF_EXIT"
-fi
-case " $* " in
-    *" --print-query "*)
-        printf '%s\n' "${TNX_TEST_QUERY:-test-name}"
-        printf '%s\n' "$input" | sed -n '1p'
-        ;;
-    *)
-        if [ -n "${TNX_TEST_MATCH:-}" ]; then
-            printf '%s\n' "$input" | grep -F -m1 "$TNX_TEST_MATCH"
-        else
-            printf '%s\n' "$input" | sed -n "${TNX_TEST_PICK:-1}p"
-        fi
-        ;;
-esac
+echo "unexpected $tool invocation" >&2
+exit 99
 EOF
-chmod +x "$TMP/bin/fzf"
+    chmod +x "$TMP/bin/$tool"
+done
 
 cat > "$TMP/bin/copyq" <<'EOF'
 #!/usr/bin/env bash
@@ -68,96 +52,82 @@ pane_one="$(tmux -L "$SOCKET" -f /dev/null new-session -d -s manager -P -F '#{pa
 pane_two="$(tmux -L "$SOCKET" split-window -d -t "$pane_one" -P -F '#{pane_id}' \
     "bash -lc 'printf ready-two; sleep 60'")"
 
-run_manage() {
-    PATH="$TMP/bin:$PATH" \
+run_manage_keys() {
+    local keys="$1"
+    shift
+    printf '%b' "$keys" | PATH="$TMP/bin:$PATH" \
         TNX_TMUX_ARGS="-L $SOCKET" \
         TNX_TEST_COPYQ_LOG="$TMP/copyq.log" \
-        TNX_TEST_FZF_ARGS="$TMP/fzf-args" \
-        TNX_TEST_FZF_EXIT="${TNX_TEST_FZF_EXIT:-}" \
-        TNX_MANAGER_FZF_OPTIONS="" \
         TNX_MANAGER_PREVIEW=1 TNX_MANAGER_PREVIEW_FOLLOW=1 \
-        TNX_MANAGER_CONFIRM=0 \
-        "$BIN" manage "$@"
+        TNX_MANAGER_CONFIRM="${TNX_MANAGER_CONFIRM:-0}" \
+        "$BIN" manage "$@" >/dev/null
 }
 
 tmux -L "$SOCKET" select-pane -t "$pane_one"
-run_manage pane switch
+run_manage_keys '\r' pane switch
 [ "$(tmux -L "$SOCKET" display-message -p '#{pane_id}')" = "$pane_two" ]
-grep -Fxq 'right:50%:wrap:follow' "$TMP/fzf-args"
 
+# Preview width & popup size validation
 tmux -L "$SOCKET" set-option -g @tmux_nexus_manager_preview_width '40%'
-TNX_TEST_FZF_EXIT=130 run_manage pane switch
-grep -Fxq 'right:40%:wrap:follow' "$TMP/fzf-args"
-TNX_MANAGER_PREVIEW_WIDTH=60 TNX_TEST_FZF_EXIT=130 run_manage pane switch
-grep -Fxq 'right:60%:wrap:follow' "$TMP/fzf-args"
-if TNX_MANAGER_PREVIEW_WIDTH=100 run_manage pane switch 2>"$TMP/width-error"; then
+run_manage_keys '\x1b' pane switch
+TNX_MANAGER_PREVIEW_WIDTH=60 run_manage_keys '\x1b' pane switch
+if TNX_MANAGER_PREVIEW_WIDTH=100 run_manage_keys '\x1b' pane switch 2>"$TMP/width-error"; then
     echo "manager integration: accepted an invalid preview width" >&2
     exit 1
 fi
 grep -Fq 'TNX_MANAGER_PREVIEW_WIDTH' "$TMP/width-error"
 tmux -L "$SOCKET" set-option -gu @tmux_nexus_manager_preview_width
 
-for layout in '--tmux=bottom,86%,58%' '--tmux bottom,86%,58%' '--tmux' '--no-tmux'; do
-    tmux -L "$SOCKET" set-option -g @tmux_nexus_manager_fzf_options "-- $layout"
-    TNX_TEST_FZF_EXIT=130 run_manage pane switch
-    case "$layout" in
-        '--tmux bottom,86%,58%')
-            grep -Fxq -- '--tmux' "$TMP/fzf-args"
-            grep -Fxq 'bottom,86%,58%' "$TMP/fzf-args"
-            ;;
-        *) grep -Fxq -- "$layout" "$TMP/fzf-args" ;;
-    esac
-    if grep -Fxq -- '--tmux=center,62%,38%' "$TMP/fzf-args"; then
-        echo "manager integration: default popup overrides an explicit layout" >&2
-        exit 1
-    fi
-done
-tmux -L "$SOCKET" set-option -gu @tmux_nexus_manager_fzf_options
+if TNX_MANAGER_POPUP_WIDTH=bad run_manage_keys '\x1b' pane switch 2>"$TMP/popup-error"; then
+    echo "manager integration: accepted an invalid popup width" >&2
+    exit 1
+fi
+grep -Fq 'invalid manager popup size' "$TMP/popup-error"
 
 pane_remote="$(tmux -L "$SOCKET" split-window -d -t "$pane_one" -P -F '#{pane_id}' \
     "env -i /bin/sh -c 'printf \"\\033]7;file://remote.example/path%%20B\\033\\\\\"; sleep 60'")"
 sleep 0.2
 
 tmux -L "$SOCKET" copy-mode -t "$pane_two"
-run_manage copy-mode cancel
+run_manage_keys '' copy-mode cancel
 [ "$(tmux -L "$SOCKET" display-message -p -t "$pane_two" '#{pane_in_mode}')" = 0 ]
 
 tmux -L "$SOCKET" set-buffer -b manager-test 'manager-clipboard'
-TNX_TEST_MATCH="manager-clipboard" run_manage clipboard buffer
+run_manage_keys 'manager-clipboard\r' clipboard buffer
 sleep 0.1
 tmux -L "$SOCKET" capture-pane -p -t "$pane_two" | grep -Fq manager-clipboard
 
-TNX_TEST_MATCH="copyq-line-one copyq-line-two" run_manage clipboard system
+run_manage_keys 'copyq-line-one\r' clipboard system
 sleep 0.1
 tmux -L "$SOCKET" capture-pane -p -t "$pane_two" | grep -Fq copyq-line-one
-test "$(cat "$TMP/copyq.log")" = "$(printf 'count\ncount\nread 0\nread 1\nread 0')"
+test "$(cat "$TMP/copyq.log")" = "$(printf 'count\nread 0\nread 1')"
 
-TNX_TEST_MATCH="remote.example:/path B" run_manage pane switch
+run_manage_keys 'remote.example:/path B\r' pane switch
 [ "$(tmux -L "$SOCKET" display-message -p '#{pane_id}')" = "$pane_remote" ]
 
 tmux -L "$SOCKET" bind-key -T prefix C-g set-option -g @manager_binding_ran yes
-TNX_TEST_MATCH="@manager_binding_ran" run_manage keybinding
+run_manage_keys '@manager_binding_ran\r' keybinding
 [ "$(tmux -L "$SOCKET" show-option -gqv @manager_binding_ran)" = yes ]
 
-TNX_TEST_FZF_EXIT=130 run_manage pane switch
-if TNX_TEST_FZF_EXIT=2 run_manage pane switch 2>/dev/null; then
-    echo "manager integration: fzf failure was treated as cancellation" >&2
-    exit 1
-fi
+# Cancel leaves active pane unchanged
+run_manage_keys '\x1b' pane switch
+[ "$(tmux -L "$SOCKET" display-message -p '#{pane_id}')" = "$pane_remote" ]
 
-TNX_TEST_QUERY="created-manager-session" run_manage session new
+# Multi-step session create + kill (with in-popup confirm tested too!)
+run_manage_keys 'created-manager-session\r' session new
 tmux -L "$SOCKET" has-session -t created-manager-session
-TNX_TEST_MATCH="created-manager-session" run_manage session kill
+TNX_MANAGER_CONFIRM=1 run_manage_keys 'created-manager-session\rn' session kill
+tmux -L "$SOCKET" has-session -t created-manager-session
+TNX_MANAGER_CONFIRM=1 run_manage_keys 'created-manager-session\ry' session kill
 if tmux -L "$SOCKET" has-session -t created-manager-session 2>/dev/null; then
     echo "manager integration: session kill left the selected session alive" >&2
     exit 1
 fi
 
 tmux -L "$SOCKET" new-window -d -t manager -n old-manager-window 'sleep 60'
-TNX_TEST_MATCH="old-manager-window" TNX_TEST_QUERY="renamed-manager-window" \
-    run_manage window rename
+run_manage_keys 'old-manager-window\rrenamed-manager-window\r' window rename
 [ "$(tmux -L "$SOCKET" list-windows -t manager -F '#{window_name}' | grep -c '^renamed-manager-window$')" = 1 ]
-TNX_TEST_MATCH="renamed-manager-window" run_manage window kill
+run_manage_keys 'renamed-manager-window\r' window kill
 if tmux -L "$SOCKET" list-windows -t manager -F '#{window_name}' | \
     grep -q '^renamed-manager-window$'; then
     echo "manager integration: window kill left the selected window alive" >&2
@@ -170,7 +140,7 @@ tmux -L "$SOCKET" new-session -d -s linked-other 'sleep 60'
 tmux -L "$SOCKET" link-window -s "$linked_window" -t linked-other:
 linked_index="$(tmux -L "$SOCKET" display-message -p \
     -t "manager:$linked_window" '#{window_index}')"
-TNX_TEST_MATCH="manager:$linked_index: linked-manager-window" run_manage window kill
+run_manage_keys "manager:$linked_index: linked-manager-window\r" window kill
 if tmux -L "$SOCKET" list-windows -t manager -F '#{window_name}' | \
     grep -q '^linked-manager-window$'; then
     echo "manager integration: selected window link was not removed" >&2
@@ -184,7 +154,7 @@ fi
 tmux -L "$SOCKET" kill-session -t linked-other
 
 marker="$TMP/menu-ran"
-TNX_MANAGER_MENU="mark\nprintf '%s' done > '$marker'\n" run_manage menu
+TNX_MANAGER_MENU="mark\nprintf '%s' done > '$marker'\n" run_manage_keys 'mark\r' menu
 for _ in $(seq 1 50); do
     [ -f "$marker" ] && break
     sleep 0.02
@@ -193,7 +163,7 @@ done
 
 sleep 60 &
 child_pid=$!
-TNX_TEST_MATCH=" $child_pid " run_manage process terminate
+run_manage_keys " $child_pid \r" process terminate
 for _ in $(seq 1 50); do
     ! kill -0 "$child_pid" 2>/dev/null && break
     sleep 0.02
@@ -204,6 +174,8 @@ if kill -0 "$child_pid" 2>/dev/null; then
 fi
 
 tmux -L "$SOCKET" set-option -g @tmux_nexus_manager_key ''
-TNX_TMUX_ARGS="-L $SOCKET" "$BIN" doctor | grep -Fq 'manager: key= order='
+doctor_out="$(PATH="$TMP/bin:$PATH" TNX_TMUX_ARGS="-L $SOCKET" "$BIN" doctor)"
+printf '%s\n' "$doctor_out" | grep -Fq 'picker: native'
+printf '%s\n' "$doctor_out" | grep -Fq 'manager: key= order='
 
 echo "manager integration tests passed"

@@ -1,8 +1,4 @@
-use std::{
-    fs::{self, File},
-    io::{BufReader, BufWriter, Write},
-    path::{Path, PathBuf},
-};
+use std::{fs::File, io::BufReader, path::Path};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -80,30 +76,6 @@ impl SearchIndex {
             .map(String::as_str)
     }
 
-    pub fn save_preview_panes(&self, directory: &Path) -> Result<()> {
-        fs::create_dir_all(directory)
-            .with_context(|| format!("failed to create {}", directory.display()))?;
-        for (pane_index, pane) in self.panes.iter().enumerate() {
-            let path = preview_pane_path(directory, pane_index);
-            let file = File::create(&path)
-                .with_context(|| format!("failed to create {}", path.display()))?;
-            let mut writer = BufWriter::new(file);
-            serde_json::to_writer(&mut writer, pane)?;
-            writer
-                .flush()
-                .with_context(|| format!("failed to write {}", path.display()))?;
-        }
-        Ok(())
-    }
-
-    pub fn load_preview_pane(directory: &Path, pane_index: usize) -> Result<PaneSnapshot> {
-        let path = preview_pane_path(directory, pane_index);
-        let file =
-            File::open(&path).with_context(|| format!("failed to open {}", path.display()))?;
-        serde_json::from_reader(BufReader::new(file))
-            .with_context(|| format!("failed to parse {}", path.display()))
-    }
-
     #[allow(dead_code)]
     pub fn legacy_tsv(&self, record: &Record) -> Option<String> {
         let pane = self.pane_for(record)?;
@@ -114,10 +86,6 @@ impl SearchIndex {
             pane.pane_id, pane.location, pane.command, pane.window_name, line_no, text
         ))
     }
-}
-
-fn preview_pane_path(directory: &Path, pane_index: usize) -> PathBuf {
-    directory.join(format!("pane-{pane_index}.json"))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -151,7 +119,6 @@ impl LegacyRecord {
 #[cfg(test)]
 mod tests {
     use super::{LegacyRecord, PaneSnapshot, Record, SearchIndex};
-    use tempfile::tempdir;
 
     #[test]
     fn parses_legacy_record_with_tabs_in_text() {
@@ -218,26 +185,5 @@ mod tests {
             index.legacy_tsv(&index.records[0]).as_deref(),
             Some("%1\ts:1.0\tzsh\tmain\t1225\talpha")
         );
-    }
-
-    #[test]
-    fn preview_snapshot_loads_one_pane() {
-        let directory = tempdir().unwrap();
-        let index = SearchIndex {
-            panes: vec![PaneSnapshot {
-                location: "s:1.0".into(),
-                pane_id: "%1".into(),
-                command: "zsh".into(),
-                window_name: "main".into(),
-                history_start_line: 0,
-                lines: vec!["alpha".into(), "beta".into()],
-            }],
-            ..SearchIndex::default()
-        };
-
-        index.save_preview_panes(directory.path()).unwrap();
-        let pane = SearchIndex::load_preview_pane(directory.path(), 0).unwrap();
-        assert_eq!(pane.location(), "s:1.0");
-        assert_eq!(pane.lines, vec!["alpha", "beta"]);
     }
 }

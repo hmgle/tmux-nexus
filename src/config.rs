@@ -32,7 +32,9 @@ pub struct Config {
     pub preview: bool,
     pub prompt_query: bool,
     pub default_action: ActionKind,
-    pub fzf_options: String,
+    pub popup_width: String,
+    pub popup_height: String,
+    pub preview_width: u8,
     pub search_mode: SearchMode,
     pub motion_hints: String,
     pub motion_case_mode: CaseMode,
@@ -79,7 +81,13 @@ impl Config {
             prompt_query: bool_setting("prompt_query", "TNX_PROMPT_QUERY")?.unwrap_or(false),
             default_action: parse_setting("default_action", "TNX_DEFAULT_ACTION")?
                 .unwrap_or_default(),
-            fzf_options: setting("fzf_options", "TNX_FZF_OPTIONS")?.unwrap_or_default(),
+            popup_width: setting("popup_width", "TNX_POPUP_WIDTH")?.unwrap_or_else(|| "80%".into()),
+            popup_height: setting("popup_height", "TNX_POPUP_HEIGHT")?
+                .unwrap_or_else(|| "60%".into()),
+            preview_width: setting("preview_width", "TNX_PREVIEW_WIDTH")?
+                .map(|value| parse_preview_width(&value))
+                .transpose()?
+                .unwrap_or(55),
             search_mode: SearchMode::Literal,
             motion_hints: setting("motion_hints", "TNX_MOTION_HINTS")?
                 .unwrap_or_else(|| "asdghklqwertyuiopzxcvbnmfj;".into()),
@@ -210,6 +218,16 @@ fn nonzero(value: usize) -> Option<usize> {
     (value > 0).then_some(value)
 }
 
+fn parse_preview_width(value: &str) -> Result<u8> {
+    let trimmed = value.trim();
+    match trimmed.strip_suffix('%').unwrap_or(trimmed).parse::<u8>() {
+        Ok(width @ 1..=99) => Ok(width),
+        _ => anyhow::bail!(
+            "invalid TNX_PREVIEW_WIDTH/@tmux_nexus_preview_width value '{value}': expected 1..=99"
+        ),
+    }
+}
+
 fn validate_motion_config(config: &Config) -> Result<()> {
     let distinct: HashSet<char> = config.motion_hints.chars().collect();
     if distinct.len() < 2 {
@@ -277,7 +295,9 @@ mod tests {
             preview: true,
             prompt_query: false,
             default_action: ActionKind::Jump,
-            fzf_options: String::new(),
+            popup_width: "80%".into(),
+            popup_height: "60%".into(),
+            preview_width: 55,
             search_mode: SearchMode::Literal,
             motion_hints: "asdf".into(),
             motion_case_mode: CaseMode::Insensitive,

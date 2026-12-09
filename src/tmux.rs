@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result};
 
-use crate::util::{shell_quote, version_at_least};
+use crate::util::version_at_least;
 
 pub fn have(program: &str) -> bool {
     which::which(program).is_ok()
@@ -37,19 +37,6 @@ impl TmuxClient {
         let mut command = Command::new("tmux");
         command.args(&self.args);
         command
-    }
-
-    /// Quote a command for fzf's preview shell, including the selected socket.
-    pub fn shell_command<const N: usize>(&self, args: [&str; N]) -> String {
-        std::iter::once("tmux".to_string())
-            .chain(
-                self.args
-                    .iter()
-                    .map(|arg| shell_quote(&arg.to_string_lossy())),
-            )
-            .chain(args.into_iter().map(shell_quote))
-            .collect::<Vec<_>>()
-            .join(" ")
     }
 
     pub fn output<I, S>(&self, args: I) -> Result<Output>
@@ -294,11 +281,15 @@ fn parse_show_option_output(output: &str) -> Option<String> {
 
 pub fn show_options(prefix: &str) -> Result<Vec<(String, String)>> {
     let output = stdout(["show-options", "-gq"])?;
-    Ok(output
+    Ok(parse_options_with_prefix(&output, prefix))
+}
+
+pub fn parse_options_with_prefix(output: &str, prefix: &str) -> Vec<(String, String)> {
+    output
         .lines()
         .filter_map(parse_show_option_line)
         .filter(|(name, _)| name.starts_with(prefix))
-        .collect())
+        .collect()
 }
 
 fn parse_show_option_line(line: &str) -> Option<(String, String)> {
@@ -365,8 +356,8 @@ mod tests {
     #[test]
     fn parses_quoted_tmux_option() {
         assert_eq!(
-            parse_show_option_line("@tmux_nexus_fzf_options \"--height 80%\""),
-            Some(("@tmux_nexus_fzf_options".into(), "--height 80%".into()))
+            parse_show_option_line("@tmux_nexus_popup_width \"80%\""),
+            Some(("@tmux_nexus_popup_width".into(), "80%".into()))
         );
     }
 

@@ -21,7 +21,17 @@ pub fn execute(
     index: &SearchIndex,
     record_id: usize,
     action: ActionKind,
+    config: &Config,
+) -> Result<()> {
+    execute_with_origin(index, record_id, action, config, None)
+}
+
+pub fn execute_with_origin(
+    index: &SearchIndex,
+    record_id: usize,
+    action: ActionKind,
     _config: &Config,
+    origin_pane: Option<&str>,
 ) -> Result<()> {
     let record = index
         .record(record_id)
@@ -44,6 +54,7 @@ pub fn execute(
             exact_line_no,
             text,
         },
+        origin_pane,
     )
 }
 
@@ -58,15 +69,21 @@ pub fn execute_legacy(record: &LegacyRecord, action: ActionKind, config: &Config
             exact_line_no,
             text: &record.text,
         },
+        None,
     )
 }
 
-fn perform(action: ActionKind, target: &ActionTarget<'_>) -> Result<()> {
+fn perform(action: ActionKind, target: &ActionTarget<'_>, origin_pane: Option<&str>) -> Result<()> {
     match action {
         ActionKind::Jump => jump(target),
         ActionKind::Copy => copy_text(target.text),
         ActionKind::Send => {
-            tmux::run(["send-keys", "-l", "--", target.text])?;
+            let mut args = vec!["send-keys"];
+            if let Some(pane) = origin_pane {
+                args.extend(["-t", pane]);
+            }
+            args.extend(["-l", "--", target.text]);
+            tmux::run(args)?;
             Ok(())
         }
         ActionKind::Print => {

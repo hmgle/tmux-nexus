@@ -34,7 +34,18 @@ struct CapturedPane {
 }
 
 pub fn build_index(config: &Config, target_pane: Option<&str>) -> Result<SearchIndex> {
-    let panes = list_panes(config.scope, target_pane)?;
+    build_index_excluding(config, target_pane, None)
+}
+
+pub fn build_index_excluding(
+    config: &Config,
+    target_pane: Option<&str>,
+    exclude_pane: Option<&str>,
+) -> Result<SearchIndex> {
+    let mut panes = list_panes(config.scope, target_pane)?;
+    if let Some(excluded) = exclude_pane {
+        panes.retain(|pane| pane.pane_id != excluded);
+    }
     let captured: Vec<CapturedPane> = panes
         .par_iter()
         .map(|pane| {
@@ -299,7 +310,9 @@ mod tests {
             preview: true,
             prompt_query: false,
             default_action: ActionKind::Jump,
-            fzf_options: String::new(),
+            popup_width: "80%".into(),
+            popup_height: "60%".into(),
+            preview_width: 55,
             search_mode: SearchMode::Literal,
             motion_hints: "asdghklqwertyuiopzxcvbnmfj;".into(),
             motion_case_mode: CaseMode::Insensitive,

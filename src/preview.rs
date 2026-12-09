@@ -1,7 +1,10 @@
+use std::fmt::Write as _;
+
 use anyhow::Result;
 
 use crate::{
     index::{LegacyRecord, PaneSnapshot, SearchIndex},
+    picker::PreviewContent,
     tmux,
     util::trim_prefix_chars,
 };
@@ -24,9 +27,44 @@ pub fn print_index_preview(
     Ok(())
 }
 
-pub fn print_pane_preview(pane: &PaneSnapshot, line_index: usize) -> Result<()> {
-    print_window(pane, line_index);
-    Ok(())
+/// Build an in-memory ANSI preview with ±40 lines of surrounding context and
+/// `focus_line` centered on the matched row. Zero disk I/O, zero subprocesses.
+pub fn format_pane_preview_content(pane: &PaneSnapshot, line_index: usize) -> PreviewContent {
+    if pane.lines.is_empty() {
+        return PreviewContent::plain("(no pane content)");
+    }
+
+    let target = line_index.min(pane.lines.len() - 1);
+    let half = 40usize;
+    let start = target.saturating_sub(half);
+    let end = (target + half + 1).min(pane.lines.len());
+
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(
+        out,
+        "\x1b[1;36m{}\x1b[0m  \x1b[2m({})\x1b[0m",
+        pane.location(),
+        pane.command
+    );
+    let _ = writeln!(
+        out,
+        "\x1b[2mlines {}-{} of {}\x1b[0m\n",
+        start + 1,
+        end,
+        pane.lines.len()
+    );
+
+    let header_lines = 3usize;
+    for (idx, line) in pane.lines[start..end].iter().enumerate() {
+        let line_no = start + idx + 1;
+        if line_no == target + 1 {
+            let _ = writeln!(out, "\x1b[1;33m>{:6} \x1b[1;37m{}\x1b[0m", line_no, line);
+        } else {
+            let _ = writeln!(out, " {:6}  {}", line_no, line);
+        }
+    }
+
+    PreviewContent::focused(out, header_lines + (target - start))
 }
 
 pub fn print_legacy_preview(record: &LegacyRecord) -> Result<()> {

@@ -33,26 +33,26 @@ export PATH="$TMP/bin:$PATH"
 TNX_LAUNCH_KEY=G TNX_MOTION_KEY=M TNX_MOTION2_KEY=N bash "$plugin/tmux_nexus.tmux"
 
 bindings="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix)"
-search_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+G[[:space:]].*tnx search')"
-pane_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+/[[:space:]].*tnx search --scope pane')"
+search_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+G[[:space:]].*display-popup.*search --in-popup')"
+pane_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+/[[:space:]].*display-popup.*search --in-popup --scope pane')"
 motion_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+M[[:space:]].*motion-s.sh')"
 motion2_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+N[[:space:]].*motion-s2.sh')"
-manager_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+F[[:space:]].*tnx manage')"
-printf '%s\n' "$search_binding" | grep -Fq 'plugin\\ space'
-printf '%s\n' "$search_binding" | grep -Fq 'quote/tnx search'
-printf '%s\n' "$pane_binding" | grep -Fq 'plugin\\ space'
-printf '%s\n' "$pane_binding" | grep -Fq 'quote/tnx search --scope pane'
+manager_binding="$(printf '%s\n' "$bindings" | grep -E 'prefix[[:space:]]+F[[:space:]].*display-popup.*manage --in-popup')"
+printf '%s\n' "$search_binding" | grep -Fq "plugin space'quote/tnx"
+printf '%s\n' "$search_binding" | grep -Fq '@tnx_origin_pane'
+printf '%s\n' "$pane_binding" | grep -Fq "plugin space'quote/tnx"
+printf '%s\n' "$pane_binding" | grep -Fq 'search --in-popup --scope pane'
 printf '%s\n' "$motion_binding" | grep -Fq 'plugin\\ space'
 printf '%s\n' "$motion_binding" | grep -Fq 'quote/scripts/motion-s.sh'
 printf '%s\n' "$motion2_binding" | grep -Fq 'plugin\\ space'
 printf '%s\n' "$motion2_binding" | grep -Fq 'quote/scripts/motion-s2.sh'
-printf '%s\n' "$manager_binding" | grep -Fq 'plugin\\ space'
-printf '%s\n' "$manager_binding" | grep -Fq 'quote/tnx manage'
+printf '%s\n' "$manager_binding" | grep -Fq "plugin space'quote/tnx"
+printf '%s\n' "$manager_binding" | grep -Fq 'manage --in-popup'
 
 TNX_PANE_KEY=P bash "$plugin/tmux_nexus.tmux"
 pane_env_binding="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix |
-    grep -E 'prefix[[:space:]]+P[[:space:]].*tnx search --scope pane')"
-printf '%s\n' "$pane_env_binding" | grep -Fq 'plugin\\ space'
+    grep -E 'prefix[[:space:]]+P[[:space:]].*display-popup.*search --in-popup --scope pane')"
+printf '%s\n' "$pane_env_binding" | grep -Fq "plugin space'quote/tnx"
 
 TNX_PROMPT_QUERY=1 TNX_LAUNCH_KEY=Q TNX_PANE_KEY=W bash "$plugin/tmux_nexus.tmux"
 prompt_bindings="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix)"
@@ -73,6 +73,51 @@ if "$REAL_TMUX" -L "$SOCKET" list-keys -T prefix | \
     echo "shell quoting: empty manager key still created a binding" >&2
     exit 1
 fi
+
+# Verify tmux_nexus.tmux binds directly to a fresh matching binary and falls back
+# to the tnx launcher when the binary is stale or has a mismatched version.
+"$REAL_TMUX" -L "$SOCKET" set-option -gu @tmux_nexus_manager_key
+mkdir -p "$plugin/src" "$plugin/target/release"
+printf 'version = "9.9.9"\n' > "$plugin/Cargo.toml"
+printf 'pub fn stub() {}\n' > "$plugin/src/main.rs"
+touch -t 202501010000 "$plugin/src/main.rs" "$plugin/Cargo.toml"
+cat > "$plugin/target/release/tnx" <<'EOF'
+#!/bin/sh
+echo "tnx 9.9.9"
+EOF
+chmod +x "$plugin/target/release/tnx"
+touch -t 202501020000 "$plugin/target/release/tnx"
+bash "$plugin/tmux_nexus.tmux"
+fresh_binding="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix |
+    grep -E 'prefix[[:space:]]+F[[:space:]].*display-popup.*manage --in-popup')"
+printf '%s\n' "$fresh_binding" | grep -Fq "target/release/tnx"
+
+# Newer source invalidates the direct binary binding and falls back to the launcher.
+touch -t 202501030000 "$plugin/src/main.rs"
+bash "$plugin/tmux_nexus.tmux"
+stale_binding="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix |
+    grep -E 'prefix[[:space:]]+F[[:space:]].*display-popup.*manage --in-popup')"
+if printf '%s\n' "$stale_binding" | grep -Fq "target/release/tnx"; then
+    echo "shell quoting: stale binary was bound directly instead of falling back to launcher" >&2
+    exit 1
+fi
+printf '%s\n' "$stale_binding" | grep -Fq "plugin space'quote/tnx"
+
+# Version mismatch also falls back to the launcher even with a newer timestamp.
+cat > "$plugin/target/release/tnx" <<'EOF'
+#!/bin/sh
+echo "tnx 0.1.0"
+EOF
+chmod +x "$plugin/target/release/tnx"
+touch -t 202501040000 "$plugin/target/release/tnx"
+bash "$plugin/tmux_nexus.tmux"
+mismatch_binding="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix |
+    grep -E 'prefix[[:space:]]+F[[:space:]].*display-popup.*manage --in-popup')"
+if printf '%s\n' "$mismatch_binding" | grep -Fq "target/release/tnx"; then
+    echo "shell quoting: version-mismatched binary was bound directly" >&2
+    exit 1
+fi
+printf '%s\n' "$mismatch_binding" | grep -Fq "plugin space'quote/tnx"
 
 command_path="$TMP/command space'quote"
 cat > "$command_path" <<'EOF'

@@ -15,15 +15,65 @@ tnx_set_option_literal() {
     tmux set-option -gq "$option" "$value"
 }
 
-search_command="$(tnx_shell_quote "$CURRENT_DIR/tnx") search"
-pane_search_command="$search_command --scope pane --target #{pane_id}"
+tnx_expected_version() {
+    local manifest="$CURRENT_DIR/Cargo.toml"
+    [ -r "$manifest" ] || return 1
+    local line
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^version[[:space:]]*=[[:space:]]*\"([^\"]+)\" ]]; then
+            printf '%s\n' "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    done < "$manifest"
+    return 1
+}
+
+tnx_source_is_newer() {
+    local bin="$1"
+    [ -d "$CURRENT_DIR/src" ] || return 1
+    find "$CURRENT_DIR/src" "$CURRENT_DIR/Cargo.toml" "$CURRENT_DIR/Cargo.lock" \
+        -type f -newer "$bin" -print -quit 2>/dev/null | grep -q .
+}
+
+tnx_is_current_exec() {
+    local bin="$1"
+    local expected_version="$2"
+    local version_output
+    [ -n "$bin" ] && [ -x "$bin" ] || return 1
+    [ -n "$expected_version" ] || return 1
+    version_output="$("$bin" --version 2>/dev/null)" || return 1
+    [ "${version_output##* }" = "$expected_version" ] || return 1
+    ! tnx_source_is_newer "$bin"
+}
+
+tnx_resolve_exec() {
+    if [ -n "${TNX_BIN:-}" ] && [ -x "$TNX_BIN" ]; then
+        printf '%s\n' "$TNX_BIN"
+        return
+    fi
+    local expected_version=""
+    expected_version="$(tnx_expected_version 2>/dev/null || true)"
+    local candidate
+    for candidate in \
+        "$CURRENT_DIR/target/release/tnx" \
+        "$CURRENT_DIR/target/debug/tnx" \
+        "$CURRENT_DIR/bin/tnx"; do
+        if tnx_is_current_exec "$candidate" "$expected_version"; then
+            printf '%s\n' "$candidate"
+            return
+        fi
+    done
+    printf '%s\n' "$CURRENT_DIR/tnx"
+}
+
+tnx_exec="$(tnx_resolve_exec)"
+
 # shellcheck disable=SC2016
 prompt_search_command='s=$(tmux show-option -gqv @tmux_nexus_prompt_script) && exec "$s" all #{client_pid} "" #{q:client_name}'
 # shellcheck disable=SC2016
 pane_prompt_search_command='s=$(tmux show-option -gqv @tmux_nexus_prompt_script) && exec "$s" pane #{client_pid} #{pane_id} #{q:client_name}'
 motion_command="$(tnx_shell_quote "$CURRENT_DIR/scripts/motion-s.sh") #{client_pid} #{window_id} #{q:client_name}"
 motion2_command="$(tnx_shell_quote "$CURRENT_DIR/scripts/motion-s2.sh") #{client_pid} #{window_id} #{q:client_name}"
-manager_command="$(tnx_shell_quote "$CURRENT_DIR/tnx") manage"
 
 launch_key=$(tmux show-option -gqv "@tmux_nexus_launch_key" 2>/dev/null)
 launch_key="${TNX_LAUNCH_KEY:-${launch_key:-g}}"
@@ -37,11 +87,19 @@ if [ "${TNX_MANAGER_KEY+x}" = x ]; then
     manager_key="$TNX_MANAGER_KEY"
 elif tmux show-option -g "@tmux_nexus_manager_key" >/dev/null 2>&1; then
     manager_key=$(tmux show-option -gqv "@tmux_nexus_manager_key" 2>/dev/null)
-elif [ "${TMUX_FZF_LAUNCH_KEY+x}" = x ]; then
-    manager_key="$TMUX_FZF_LAUNCH_KEY"
 else
     manager_key="F"
 fi
+
+popup_width=$(tmux show-option -gqv "@tmux_nexus_popup_width" 2>/dev/null)
+popup_width="${TNX_POPUP_WIDTH:-${popup_width:-80%}}"
+popup_height=$(tmux show-option -gqv "@tmux_nexus_popup_height" 2>/dev/null)
+popup_height="${TNX_POPUP_HEIGHT:-${popup_height:-60%}}"
+manager_popup_width=$(tmux show-option -gqv "@tmux_nexus_manager_popup_width" 2>/dev/null)
+manager_popup_width="${TNX_MANAGER_POPUP_WIDTH:-${manager_popup_width:-86%}}"
+manager_popup_height=$(tmux show-option -gqv "@tmux_nexus_manager_popup_height" 2>/dev/null)
+manager_popup_height="${TNX_MANAGER_POPUP_HEIGHT:-${manager_popup_height:-58%}}"
+
 motion_copy_mode_no_prefix=$(tmux show-option -gqv "@tmux_nexus_motion_copy_mode_no_prefix" 2>/dev/null)
 motion_copy_mode_no_prefix="${motion_copy_mode_no_prefix:-${TNX_MOTION_COPY_MODE_NO_PREFIX:-0}}"
 prompt_query=$(tmux show-option -gqv "@tmux_nexus_prompt_query" 2>/dev/null)
@@ -54,7 +112,12 @@ case "$prompt_query" in
         tmux bind-key "$launch_key" run-shell "$prompt_search_command"
         ;;
     *)
-        tmux bind-key "$launch_key" run-shell -b "$search_command"
+        tmux bind-key "$launch_key" \
+            set-option -gqF @tnx_origin_pane '#{pane_id}' '\;' \
+            display-popup -E \
+            -w "$popup_width" -h "$popup_height" \
+            -T " tmux-nexus search " \
+            "$tnx_exec" search --in-popup
         ;;
 esac
 
@@ -64,7 +127,12 @@ if [ -n "$pane_key" ]; then
             tmux bind-key "$pane_key" run-shell "$pane_prompt_search_command"
             ;;
         *)
-            tmux bind-key "$pane_key" run-shell -b "$pane_search_command"
+            tmux bind-key "$pane_key" \
+                set-option -gqF @tnx_origin_pane '#{pane_id}' '\;' \
+                display-popup -E \
+                -w "$popup_width" -h "$popup_height" \
+                -T " tmux-nexus search " \
+                "$tnx_exec" search --in-popup --scope pane
             ;;
     esac
 fi
@@ -78,7 +146,12 @@ if [ -n "$motion2_key" ]; then
 fi
 
 if [ -n "$manager_key" ]; then
-    tmux bind-key "$manager_key" run-shell -b "$manager_command"
+    tmux bind-key "$manager_key" \
+        set-option -gqF @tnx_origin_pane '#{pane_id}' '\;' \
+        display-popup -E \
+        -w "$manager_popup_width" -h "$manager_popup_height" \
+        -T " tmux-nexus " \
+        "$tnx_exec" manage --in-popup
 fi
 
 case "$motion_copy_mode_no_prefix" in

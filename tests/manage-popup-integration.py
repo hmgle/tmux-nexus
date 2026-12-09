@@ -1,4 +1,4 @@
-"""Exercise and time pane switching through an isolated attached tmux client."""
+"""Exercise and time native popup picker flows through an isolated attached tmux client."""
 
 import fcntl
 import json
@@ -18,13 +18,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BIN = Path(os.environ.get("TNX_BIN", ROOT / "target/debug/tnx")).resolve()
 LAUNCHER = Path(os.environ.get("TNX_TEST_LAUNCHER", ROOT / "tnx")).resolve()
-LAUNCH_MODE = os.environ.get("TNX_TEST_LAUNCH_MODE", "override")
-if LAUNCH_MODE not in ("normal", "override"):
-    raise ValueError("TNX_TEST_LAUNCH_MODE must be normal or override")
+LAUNCH_MODE = os.environ.get("TNX_TEST_LAUNCH_MODE", "direct")
+if LAUNCH_MODE not in ("direct", "normal", "override"):
+    raise ValueError("TNX_TEST_LAUNCH_MODE must be direct, normal, or override")
 SAMPLES = int(os.environ.get("TNX_TEST_SAMPLES", "3"))
 PANES = int(os.environ.get("TNX_TEST_PANES", "2"))
 if SAMPLES < 1 or PANES < 2:
     raise ValueError("use at least one sample and two panes")
+
 with tempfile.TemporaryDirectory(prefix="tnx-manager-ui-") as directory:
     tmp = Path(directory)
     socket = str(tmp / "tmux socket's.sock")
@@ -39,11 +40,13 @@ with tempfile.TemporaryDirectory(prefix="tnx-manager-ui-") as directory:
         TNX_TMUX_ARGS=shlex.join(["-S", socket]),
         TMPDIR=directory,
     )
+    # Failing stubs prove zero dependency on fzf or fzf-tmux.
     tools = tmp / "bin"
     tools.mkdir()
-    wrapper = tools / "fzf-tmux"
-    wrapper.write_text("#!/bin/sh\necho unexpected-fzf-tmux >&2\nexit 99\n")
-    wrapper.chmod(0o755)
+    for tool in ("fzf", "fzf-tmux"):
+        stub = tools / tool
+        stub.write_text(f"#!/bin/sh\necho unexpected-{tool} >&2\nexit 99\n")
+        stub.chmod(0o755)
     env["PATH"] = str(tools) + os.pathsep + env["PATH"]
 
     def tmux(*args):
@@ -67,7 +70,7 @@ with tempfile.TemporaryDirectory(prefix="tnx-manager-ui-") as directory:
         while time.monotonic() < deadline:
             if predicate():
                 return
-            drain(0.005)
+            drain(0.003)
         raise AssertionError(
             f"timeout: {description}\n{bytes(output)[-1500:]!r}\n{tmux('show-messages')}"
         )
@@ -103,9 +106,9 @@ with tempfile.TemporaryDirectory(prefix="tnx-manager-ui-") as directory:
         )
         for _ in range(2, PANES):
             tmux("new-window", "-d", "sleep 120")
-        tmux(
-            "set-option", "-g", "@tmux_nexus_manager_fzf_options", "-p -w 86% -h 58% -m"
-        )
+
+        tmux("set-option", "-g", "@tmux_nexus_manager_popup_width", "86%")
+        tmux("set-option", "-g", "@tmux_nexus_manager_popup_height", "58%")
         tmux(
             "set-option",
             "-g",
@@ -120,21 +123,85 @@ with tempfile.TemporaryDirectory(prefix="tnx-manager-ui-") as directory:
         )
         done = tmp / "done"
         errors = tmp / "errors"
-        launch_env = ["env", "BASH_FUNC_tnx_test%%=() { :; }"]
-        if LAUNCH_MODE == "override":
-            launch_env.append(f"TNX_BIN={BIN}")
 
         def bind_picker(category, action):
-            command = shlex.join(
-                launch_env + [str(LAUNCHER), "manage", category, action]
-            )
-            tmux(
-                "bind-key",
-                "f",
-                "run-shell",
-                "-b",
-                f"{command} 2>{shlex.quote(str(errors))}; touch {shlex.quote(str(done))}",
-            )
+            if LAUNCH_MODE == "direct":
+                # Direct tmux display-popup -E binding (fastest path, matches tmux_nexus.tmux).
+                tmux(
+                    "bind-key",
+                    "f",
+                    "set-option",
+                    "-gqF",
+                    "@tnx_origin_pane",
+                    "#{pane_id}",
+                    r"\;",
+                    "display-popup",
+                    "-E",
+                    "-w",
+                    "86%",
+                    "-h",
+                    "58%",
+                    "env",
+                    "BASH_FUNC_tnx_test%%=() { :; }",
+                    str(BIN),
+                    "manage",
+                    category,
+                    action,
+                    "--in-popup",
+                )
+            else:
+                launch_env = ["env", "BASH_FUNC_tnx_test%%=() { :; }"]
+                if LAUNCH_MODE == "override":
+                    launch_env.append(f"TNX_BIN={BIN}")
+                command = shlex.join(
+                    launch_env + [str(LAUNCHER), "manage", category, action]
+                )
+                tmux(
+                    "bind-key",
+                    "f",
+                    "run-shell",
+                    "-b",
+                    f"{command} 2>{shlex.quote(str(errors))}; touch {shlex.quote(str(done))}",
+                )
+
+        def server_has_popup_child(server_pid):
+            proc = Path("/proc")
+            if not proc.is_dir():
+                return False
+            for entry in proc.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    stat = (entry / "stat").read_text()
+                    rparen = stat.rfind(")")
+                    if rparen == -1:
+                        continue
+                    comm = stat[stat.find("(") + 1 : rparen]
+                    ppid = stat[rparen + 2 :].split()[1]
+                    if ppid == server_pid and comm in ("tnx", "env"):
+                        return True
+                except OSError:
+                    continue
+            return False
+
+        server_pid = tmux("display-message", "-p", "#{pid}")
+
+        def wait_closed(expected_pane=None):
+            if LAUNCH_MODE == "direct":
+                if expected_pane is not None:
+                    wait(
+                        lambda: tmux("display-message", "-p", "#{pane_id}") == expected_pane
+                        and not server_has_popup_child(server_pid),
+                        "popup close",
+                    )
+                else:
+                    wait(
+                        lambda: not server_has_popup_child(server_pid),
+                        "popup exit",
+                    )
+            else:
+                wait(done.exists, "popup completion")
+                assert not errors.read_text(), errors.read_text()
 
         bind_picker("pane", "switch")
         attached = subprocess.Popen(
@@ -143,45 +210,67 @@ with tempfile.TemporaryDirectory(prefix="tnx-manager-ui-") as directory:
             stdout=slave,
             stderr=slave,
             env=env,
-            # Single-threaded PTY fixture: the child needs a controlling terminal.
             preexec_fn=attach_setup,  # noqa: PLW1509
         )
         drain(0.3)
-        times = []
+
+        times_prompt = []
+        times_preview = []
         for _ in range(SAMPLES):
             done.unlink(missing_ok=True)
             output.clear()
             start = time.monotonic()
             os.write(master, b"\x02f")
             wait(lambda: b"pane>" in output, "pane picker")
-            times.append((time.monotonic() - start) * 1000)
+            times_prompt.append((time.monotonic() - start) * 1000)
             wait(lambda: b"PREVIEW_MANAGER_TARGET" in output, "pane preview")
+            times_preview.append((time.monotonic() - start) * 1000)
             os.write(master, b"\x1b")
-            wait(done.exists, "cancel completion")
+            wait_closed(origin)
             assert tmux("display-message", "-p", "#{pane_id}") == origin
-            assert not errors.read_text(), errors.read_text()
-            drain(0.05)
-        # Enter must activate the same pane that the preview displays.
-        done.unlink()
+            drain(0.02)
+
+        # Fragmented CSI (ESC [ followed later by B) and fragmented UTF-8 must NOT
+        # exit the picker as Esc or corrupt characters.
+        done.unlink(missing_ok=True)
         output.clear()
         os.write(master, b"\x02f")
-        wait(lambda: b"PREVIEW_MANAGER_TARGET" in output, "preview before selection")
+        wait(lambda: b"PREVIEW_MANAGER_TARGET" in output, "preview before fragmented input")
+        # Split Down arrow across two writes with an 80 ms gap (> 50 ms seq wait).
+        os.write(master, b"\x1b[")
+        time.sleep(0.08)
+        os.write(master, b"B")
+        drain(0.05)
+        # Split Up arrow to return to the target row, proving the picker stayed open.
+        os.write(master, b"\x1b")
+        time.sleep(0.005)
+        os.write(master, b"[A")
+        drain(0.05)
+        # Split 3-byte UTF-8 ('中') across writes, verify it appears in the query, then clear.
+        utf8_bytes = "中".encode("utf-8")
+        output.clear()
+        os.write(master, utf8_bytes[:1])
+        time.sleep(0.02)
+        os.write(master, utf8_bytes[1:2])
+        time.sleep(0.02)
+        os.write(master, utf8_bytes[2:])
+        wait(lambda: utf8_bytes in output, "fragmented utf-8 character in prompt")
+        os.write(master, b"\x15")  # Ctrl-U clears query
+        wait(lambda: b"PREVIEW_MANAGER_TARGET" in output, "preview restored after clear")
         os.write(master, b"\r")
-        wait(done.exists, "switch completion")
+        wait_closed(target)
         assert tmux("display-message", "-p", "#{pane_id}") == target
-        assert not errors.read_text(), errors.read_text()
 
         def check_preview(category, action, marker):
             bind_picker(category, action)
-            done.unlink()
+            done.unlink(missing_ok=True)
             output.clear()
             os.write(master, b"\x02f")
             wait(lambda: marker in output, category + " preview")
             os.write(master, b"\x1b")
-            wait(done.exists, category + " cancel")
-            assert not errors.read_text(), errors.read_text()
+            wait_closed(target)
             assert tmux("display-message", "-p", "#{pane_id}") == target
-            drain(0.05)
+            drain(0.02)
 
         check_preview("window", "switch", b"PREVIEW_MANAGER_ORIGIN")
         tmux(
@@ -192,9 +281,8 @@ with tempfile.TemporaryDirectory(prefix="tnx-manager-ui-") as directory:
             "printf '\\033[40;1HPREVIEW_MANAGER_SESSION'; sleep 120",
         )
         check_preview("session", "switch", b"PREVIEW_MANAGER_SESSION")
+
         injected = tmp / "injected"
-        # Both buffers have identical list summaries. Only show-buffer can
-        # expose the marker after the long prefix, and trimming selects a decoy.
         prefix = "buffer summary " + "x" * 512 + "\n"
         marker = "PREVIEW_MANAGER_BUFFER"
         for buffer_name in [" buffer ", f" buffer 'quote' $(touch {injected}) "]:
@@ -211,33 +299,66 @@ with tempfile.TemporaryDirectory(prefix="tnx-manager-ui-") as directory:
             tmux("delete-buffer", "-b", buffer_name)
             tmux("delete-buffer", "-b", decoy_name)
 
-        # Nearest-rank P95: for 20 samples, use the 19th sorted value.
-        p95 = sorted(times)[math.ceil(len(times) * 0.95) - 1]
+        # Verify native history search popup with in-memory preview & jump (zero fzf).
+        tmux(
+            "bind-key",
+            "g",
+            "set-option",
+            "-gqF",
+            "@tnx_origin_pane",
+            "#{pane_id}",
+            r"\;",
+            "display-popup",
+            "-E",
+            "-w",
+            "80%",
+            "-h",
+            "60%",
+            str(BIN),
+            "search",
+            "--in-popup",
+        )
+        output.clear()
+        os.write(master, b"\x02g")
+        wait(lambda: b"history>" in output, "history search picker")
+        wait(lambda: b">    40 " in output, "history search initial in-memory preview")
+        output.clear()
+        os.write(master, b"PREVIEW_MANAGER_ORIGIN")
+        wait(lambda: b"1/3" in output, "history search filter match")
+        os.write(master, b"\r")
+        wait(
+            lambda: tmux("display-message", "-p", "-t", origin, "#{pane_in_mode}") == "1",
+            "history search jump to origin pane",
+        )
+        tmux("send-keys", "-t", origin, "-X", "cancel")
+
+        p95 = sorted(times_prompt)[math.ceil(len(times_prompt) * 0.95) - 1]
+        p95_prev = sorted(times_preview)[math.ceil(len(times_preview) * 0.95) - 1]
         result = {
             "mode": LAUNCH_MODE,
             "launcher": str(LAUNCHER),
-            "override_binary": str(BIN) if LAUNCH_MODE == "override" else None,
+            "override_binary": str(BIN),
             "panes": PANES,
             "sample_count": SAMPLES,
-            "samples_ms": times,
-            "first_ms": times[0],
-            "median_ms": statistics.median(times),
+            "samples_ms": times_prompt,
+            "preview_samples_ms": times_preview,
+            "first_ms": times_prompt[0],
+            "median_ms": statistics.median(times_prompt),
             "p95_nearest_rank_ms": p95,
-            "max_ms": max(times),
+            "max_ms": max(times_prompt),
+            "preview_median_ms": statistics.median(times_preview),
+            "preview_p95_ms": p95_prev,
             "tmux_version": tmux("-V"),
-            "fzf_version": subprocess.check_output(
-                ["fzf", "--version"], env=env, text=True
-            ).strip(),
         }
         if destination := os.environ.get("TNX_TEST_RESULTS"):
             Path(destination).write_text(json.dumps(result, indent=2) + "\n")
         print(
             f"{LAUNCH_MODE}: {PANES} panes, {SAMPLES} samples; "
-            f"first {times[0]:.1f} ms; median {statistics.median(times):.1f} ms; "
-            f"p95 {p95:.1f} ms; max {max(times):.1f} ms"
+            f"prompt first {times_prompt[0]:.1f} ms; med {statistics.median(times_prompt):.1f} ms; "
+            f"p95 {p95:.1f} ms; max {max(times_prompt):.1f} ms | "
+            f"preview med {statistics.median(times_preview):.1f} ms; p95 {p95_prev:.1f} ms"
         )
     finally:
-        # This absolute private socket is the only server we clean up.
         subprocess.run(
             ["tmux", "-S", socket, "kill-server"],
             check=False,
@@ -248,5 +369,3 @@ with tempfile.TemporaryDirectory(prefix="tnx-manager-ui-") as directory:
         )
         if attached:
             attached.wait(timeout=5)
-        os.close(master)
-        os.close(slave)
