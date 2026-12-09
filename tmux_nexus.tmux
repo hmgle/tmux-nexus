@@ -15,17 +15,50 @@ tnx_set_option_literal() {
     tmux set-option -gq "$option" "$value"
 }
 
+tnx_expected_version() {
+    local manifest="$CURRENT_DIR/Cargo.toml"
+    [ -r "$manifest" ] || return 1
+    local line
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^version[[:space:]]*=[[:space:]]*\"([^\"]+)\" ]]; then
+            printf '%s\n' "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    done < "$manifest"
+    return 1
+}
+
+tnx_source_is_newer() {
+    local bin="$1"
+    [ -d "$CURRENT_DIR/src" ] || return 1
+    find "$CURRENT_DIR/src" "$CURRENT_DIR/Cargo.toml" "$CURRENT_DIR/Cargo.lock" \
+        -type f -newer "$bin" -print -quit 2>/dev/null | grep -q .
+}
+
+tnx_is_current_exec() {
+    local bin="$1"
+    local expected_version="$2"
+    local version_output
+    [ -n "$bin" ] && [ -x "$bin" ] || return 1
+    [ -n "$expected_version" ] || return 1
+    version_output="$("$bin" --version 2>/dev/null)" || return 1
+    [ "${version_output##* }" = "$expected_version" ] || return 1
+    ! tnx_source_is_newer "$bin"
+}
+
 tnx_resolve_exec() {
     if [ -n "${TNX_BIN:-}" ] && [ -x "$TNX_BIN" ]; then
         printf '%s\n' "$TNX_BIN"
         return
     fi
+    local expected_version=""
+    expected_version="$(tnx_expected_version 2>/dev/null || true)"
     local candidate
     for candidate in \
         "$CURRENT_DIR/target/release/tnx" \
         "$CURRENT_DIR/target/debug/tnx" \
         "$CURRENT_DIR/bin/tnx"; do
-        if [ -x "$candidate" ]; then
+        if tnx_is_current_exec "$candidate" "$expected_version"; then
             printf '%s\n' "$candidate"
             return
         fi

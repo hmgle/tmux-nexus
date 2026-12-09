@@ -74,6 +74,51 @@ if "$REAL_TMUX" -L "$SOCKET" list-keys -T prefix | \
     exit 1
 fi
 
+# Verify tmux_nexus.tmux binds directly to a fresh matching binary and falls back
+# to the tnx launcher when the binary is stale or has a mismatched version.
+"$REAL_TMUX" -L "$SOCKET" set-option -gu @tmux_nexus_manager_key
+mkdir -p "$plugin/src" "$plugin/target/release"
+printf 'version = "9.9.9"\n' > "$plugin/Cargo.toml"
+printf 'pub fn stub() {}\n' > "$plugin/src/main.rs"
+touch -t 202501010000 "$plugin/src/main.rs" "$plugin/Cargo.toml"
+cat > "$plugin/target/release/tnx" <<'EOF'
+#!/bin/sh
+echo "tnx 9.9.9"
+EOF
+chmod +x "$plugin/target/release/tnx"
+touch -t 202501020000 "$plugin/target/release/tnx"
+bash "$plugin/tmux_nexus.tmux"
+fresh_binding="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix |
+    grep -E 'prefix[[:space:]]+F[[:space:]].*display-popup.*manage --in-popup')"
+printf '%s\n' "$fresh_binding" | grep -Fq "target/release/tnx"
+
+# Newer source invalidates the direct binary binding and falls back to the launcher.
+touch -t 202501030000 "$plugin/src/main.rs"
+bash "$plugin/tmux_nexus.tmux"
+stale_binding="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix |
+    grep -E 'prefix[[:space:]]+F[[:space:]].*display-popup.*manage --in-popup')"
+if printf '%s\n' "$stale_binding" | grep -Fq "target/release/tnx"; then
+    echo "shell quoting: stale binary was bound directly instead of falling back to launcher" >&2
+    exit 1
+fi
+printf '%s\n' "$stale_binding" | grep -Fq "plugin space'quote/tnx"
+
+# Version mismatch also falls back to the launcher even with a newer timestamp.
+cat > "$plugin/target/release/tnx" <<'EOF'
+#!/bin/sh
+echo "tnx 0.1.0"
+EOF
+chmod +x "$plugin/target/release/tnx"
+touch -t 202501040000 "$plugin/target/release/tnx"
+bash "$plugin/tmux_nexus.tmux"
+mismatch_binding="$("$REAL_TMUX" -L "$SOCKET" list-keys -T prefix |
+    grep -E 'prefix[[:space:]]+F[[:space:]].*display-popup.*manage --in-popup')"
+if printf '%s\n' "$mismatch_binding" | grep -Fq "target/release/tnx"; then
+    echo "shell quoting: version-mismatched binary was bound directly" >&2
+    exit 1
+fi
+printf '%s\n' "$mismatch_binding" | grep -Fq "plugin space'quote/tnx"
+
 command_path="$TMP/command space'quote"
 cat > "$command_path" <<'EOF'
 #!/bin/sh
