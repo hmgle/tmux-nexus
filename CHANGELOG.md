@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-10
+
+### Fixed
+- Switching panes (`tnx manage pane switch`) or jumping to history lines
+  (`tnx search` / `tnx manage history`) targeting another pane in the same
+  window now activates the selected pane cleanly on tmux builds where
+  `display-popup` creates a modal floating pane (`tmux next-3.9`+). Previously,
+  `select-pane` ran while the modal popup was still open, causing tmux's
+  `window_set_active_pane` to ignore the switch and restore focus back to the
+  originating pane (and its zoom state) on popup exit.
+- Floating popup panes are now detected via tmux's `pane_floating_flag` and
+  `pane_modal_flag` inside existing single-IPC metadata queries, preventing
+  older non-floating tmux builds (such as tmux 3.4 or 3.7c) from misclassifying
+  the live originating pane when `@tnx_origin_pane` is absent or stale, and
+  deferring post-selection focus/jump commands onto a pane-scoped `pane-exited`
+  hook on the ephemeral popup pane.
+- Deferred history jumps on zoomed panes now position copy-mode scroll after
+  popup teardown so tmux's temporary zoom push/pop cannot reset scroll offset.
+
+### Validation
+- Added unit tests for floating-popup detection across tmux 3.4/3.7c/next-3.9,
+  tmux hook command quoting, and `copy_cursor_y`/`cursor_y` copy-plan parsing.
+- Added attached-PTY regression tests in `tests/manage-popup-integration.py`
+  covering same-window `[nvim]` pane switching and same-window history jumps
+  from both unzoomed and zoomed originating panes.
+
 ## [0.10.1] - 2026-12-09
 
 ### Fixed
