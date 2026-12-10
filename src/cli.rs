@@ -344,21 +344,43 @@ fn run_search(args: SearchArgs) -> Result<()> {
         }
     }
 
-    let origin_pane = args
-        .origin_pane
-        .clone()
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            args.in_popup
-                .then(|| tmux::show_option("@tnx_origin_pane"))
-                .flatten()
-        });
-    let popup_pane = if args.in_popup {
-        env::var("TMUX_PANE")
-            .ok()
-            .filter(|id| !id.is_empty() && origin_pane.as_deref() != Some(id.as_str()))
+    let (origin_pane, popup_pane) = if args.in_popup {
+        let explicit_origin = args.origin_pane.clone().filter(|v| !v.is_empty());
+        let env_pane = env::var("TMUX_PANE").ok().filter(|id| !id.is_empty());
+        if let Some(id) = env_pane {
+            let meta = tmux::stdout([
+                "display-message",
+                "-p",
+                "-t",
+                id.as_str(),
+                "#{@tnx_origin_pane}\t#{pane_floating_flag},#{pane_modal_flag}",
+            ])
+            .ok();
+            let (opt_origin, flags) = meta
+                .as_deref()
+                .map(|raw| raw.trim_end_matches(['\r', '\n']))
+                .and_then(|line| line.split_once('\t'))
+                .map(|(orig, flags)| {
+                    (
+                        (!orig.is_empty()).then(|| orig.to_string()),
+                        Some(flags.to_string()),
+                    )
+                })
+                .unwrap_or_else(|| (tmux::show_option("@tnx_origin_pane"), None));
+            let origin = explicit_origin.or(opt_origin);
+            let popup = flags.and_then(|raw| {
+                let (floating, modal) = tmux::parse_pane_flags(&raw);
+                tmux::is_floating_popup_pane(&id, origin.as_deref(), floating, modal).then_some(id)
+            });
+            (origin, popup)
+        } else {
+            (
+                explicit_origin.or_else(|| tmux::show_option("@tnx_origin_pane")),
+                None,
+            )
+        }
     } else {
-        None
+        (args.origin_pane.clone().filter(|v| !v.is_empty()), None)
     };
 
     let mut session = PickerSession::enter()?;
@@ -489,10 +511,14 @@ fn run_interactive_search(
     };
 
     session.leave();
-    for record_id in indices {
-        action::execute_with_origin(index, record_id, selected_action, config, origin_pane)?;
-    }
-    Ok(())
+    action::execute_batch_in_popup(
+        index,
+        &indices,
+        selected_action,
+        config,
+        origin_pane,
+        popup_pane,
+    )
 }
 
 fn build_search_item(index: &SearchIndex, record_id: usize) -> Option<PickerItem> {

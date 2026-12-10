@@ -190,6 +190,36 @@ impl TmuxClient {
         self.run(args)
     }
 
+    /// Run an ordered tmux command sequence, deferring it to a pane-scoped
+    /// `pane-exited` hook when executing inside a floating popup pane.
+    ///
+    /// On tmux builds where `display-popup` creates a modal floating pane,
+    /// `window_set_active_pane` is a no-op for every other pane in the same
+    /// window while `w->modal != NULL`, and popup teardown restores the
+    /// pre-popup pane and zoom state. Queuing the commands on the ephemeral
+    /// popup pane's `pane-exited` hook runs them immediately after
+    /// `server_destroy_pane` removes the modal popup and pops zoom.
+    pub fn run_or_defer_after_popup(
+        &self,
+        popup_pane: Option<&str>,
+        commands: &[Vec<OsString>],
+    ) -> Result<()> {
+        let Some(popup_pane) = popup_pane.filter(|pane| !pane.is_empty()) else {
+            return self.run_commands(commands);
+        };
+        let Some(hook_command) = format_command_sequence(commands) else {
+            return Ok(());
+        };
+        self.run([
+            "set-hook",
+            "-p",
+            "-t",
+            popup_pane,
+            "pane-exited",
+            hook_command.as_str(),
+        ])
+    }
+
     pub fn run_ignore<I, S>(&self, args: I)
     where
         I: IntoIterator<Item = S>,
@@ -204,6 +234,54 @@ fn terminate_children(children: Vec<(Vec<OsString>, Child)>) {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+pub fn parse_pane_flags(raw: &str) -> (&str, &str) {
+    raw.split_once(',').unwrap_or((raw, ""))
+}
+
+pub fn is_floating_popup_pane(
+    env_pane: &str,
+    origin_pane: Option<&str>,
+    floating_flag: &str,
+    modal_flag: &str,
+) -> bool {
+    !env_pane.is_empty()
+        && (modal_flag == "1" || (floating_flag == "1" && origin_pane != Some(env_pane)))
+}
+
+fn format_command_sequence(commands: &[Vec<OsString>]) -> Option<String> {
+    let mut rendered = Vec::new();
+    for command in commands.iter().filter(|command| !command.is_empty()) {
+        let line = command
+            .iter()
+            .map(|arg| quote_command_arg(&arg.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        rendered.push(line);
+    }
+    (!rendered.is_empty()).then(|| rendered.join(" ; "))
+}
+
+fn quote_command_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/'))
+    {
+        return arg.to_string();
+    }
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\"'\"'");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 fn display_args(args: &[OsString]) -> String {
@@ -343,7 +421,70 @@ pub fn write_to_command(program: &str, args: &[&str], input: &str) -> Result<()>
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_show_option_line, parse_show_option_output};
+    use std::ffi::OsString;
+
+    use super::{
+        format_command_sequence, is_floating_popup_pane, parse_pane_flags, parse_show_option_line,
+        parse_show_option_output,
+    };
+
+    #[test]
+    fn detects_floating_popup_pane_safely_across_tmux_versions() {
+        // tmux 3.4 (no floating/modal flags): never a floating popup pane, even without origin.
+        assert!(!is_floating_popup_pane("%0", Some("%0"), "", ""));
+        assert!(!is_floating_popup_pane("%0", None, "", ""));
+        assert!(!is_floating_popup_pane("%0", Some("%9"), "", ""));
+
+        // tmux 3.7c (floating panes exist, display-popup is still a client overlay).
+        assert!(!is_floating_popup_pane("%0", Some("%0"), "0", ""));
+        assert!(!is_floating_popup_pane("%5", Some("%5"), "1", ""));
+
+        // tmux next-3.9+ (display-popup creates a modal floating pane).
+        assert!(is_floating_popup_pane("%3", Some("%0"), "1", "1"));
+        assert!(is_floating_popup_pane("%3", None, "1", "1"));
+        assert!(is_floating_popup_pane("%6", Some("%5"), "1", "1"));
+        assert!(is_floating_popup_pane("%3", Some("%0"), "1", ""));
+
+        assert_eq!(parse_pane_flags("1,1"), ("1", "1"));
+        assert_eq!(parse_pane_flags(","), ("", ""));
+        assert_eq!(parse_pane_flags("0,"), ("0", ""));
+    }
+
+    #[test]
+    fn formats_and_quotes_deferred_tmux_hook_commands() {
+        let commands = vec![
+            vec![
+                OsString::from("switch-client"),
+                OsString::from("-t"),
+                OsString::from("$0"),
+            ],
+            vec![
+                OsString::from("select-window"),
+                OsString::from("-t"),
+                OsString::from("$0:@1"),
+            ],
+            vec![
+                OsString::from("select-pane"),
+                OsString::from("-t"),
+                OsString::from("%2"),
+            ],
+            vec![
+                OsString::from("send-keys"),
+                OsString::from("-t"),
+                OsString::from("%2"),
+                OsString::from("-X"),
+                OsString::from("search-forward-text"),
+                OsString::from("it's ; $HOME \"quoted\""),
+            ],
+        ];
+        assert_eq!(
+            format_command_sequence(&commands).as_deref(),
+            Some(
+                "switch-client -t '$0' ; select-window -t '$0:@1' ; select-pane -t '%2' ; send-keys -t '%2' -X search-forward-text 'it'\"'\"'s ; $HOME \"quoted\"'"
+            )
+        );
+        assert_eq!(format_command_sequence(&[Vec::new()]), None);
+    }
 
     #[test]
     fn parses_unquoted_tmux_option() {

@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::{ffi::OsString, sync::OnceLock};
 
 use anyhow::{Context, Result};
 
@@ -33,6 +33,47 @@ pub fn execute_with_origin(
     _config: &Config,
     origin_pane: Option<&str>,
 ) -> Result<()> {
+    let target = resolve_target(index, record_id)?;
+    perform(action, &target, origin_pane)
+}
+
+pub fn execute_batch_in_popup(
+    index: &SearchIndex,
+    record_ids: &[usize],
+    action: ActionKind,
+    config: &Config,
+    origin_pane: Option<&str>,
+    popup_pane: Option<&str>,
+) -> Result<()> {
+    if action == ActionKind::Jump {
+        if let Some(popup_pane) = popup_pane.filter(|pane| !pane.is_empty()) {
+            let client = tmux::TmuxClient::from_env()?;
+            let origin_session = origin_pane.and_then(|pane| {
+                client.try_stdout(["display-message", "-p", "-t", pane, "#{session_id}"])
+            });
+            let mut commands = Vec::new();
+            for &record_id in record_ids {
+                let target = resolve_target(index, record_id)?;
+                append_deferred_jump_commands(
+                    &client,
+                    &target,
+                    origin_session.as_deref(),
+                    &mut commands,
+                );
+            }
+            return client
+                .run_or_defer_after_popup(Some(popup_pane), &commands)
+                .context("failed to schedule jump after popup close");
+        }
+    }
+
+    for &record_id in record_ids {
+        execute_with_origin(index, record_id, action, config, origin_pane)?;
+    }
+    Ok(())
+}
+
+fn resolve_target(index: &SearchIndex, record_id: usize) -> Result<ActionTarget<'_>> {
     let record = index
         .record(record_id)
         .with_context(|| format!("record {record_id} not found"))?;
@@ -46,16 +87,12 @@ pub fn execute_with_origin(
     let exact_line_no = record
         .grid_line_no()
         .map(|line_no| history_line_no(pane.history_start_line, line_no));
-    perform(
-        action,
-        &ActionTarget {
-            pane_id: &pane.pane_id,
-            raw_line_no,
-            exact_line_no,
-            text,
-        },
-        origin_pane,
-    )
+    Ok(ActionTarget {
+        pane_id: &pane.pane_id,
+        raw_line_no,
+        exact_line_no,
+        text,
+    })
 }
 
 pub fn execute_legacy(record: &LegacyRecord, action: ActionKind, config: &Config) -> Result<()> {
@@ -181,6 +218,104 @@ fn jump(target: &ActionTarget<'_>) -> Result<()> {
     Ok(())
 }
 
+fn append_deferred_jump_commands(
+    client: &tmux::TmuxClient,
+    target: &ActionTarget<'_>,
+    origin_session: Option<&str>,
+    commands: &mut Vec<Vec<OsString>>,
+) {
+    let meta = client.try_stdout([
+        "display-message",
+        "-p",
+        "-t",
+        target.pane_id,
+        "#{session_id}\t#{history_size},#{pane_height},#{copy_cursor_y},#{cursor_y}",
+    ]);
+    let (target_session, bounds) = meta
+        .as_deref()
+        .and_then(|line| line.split_once('\t'))
+        .map(|(sess, bounds)| (Some(sess), Some(bounds)))
+        .unwrap_or((None, None));
+
+    if let Some(session_id) = target_session.filter(|sess| !sess.is_empty()) {
+        if origin_session != Some(session_id) && std::env::var_os("TMUX").is_some() {
+            commands.push(command(["switch-client", "-t", session_id]));
+        }
+    }
+    commands.push(command(["select-window", "-t", target.pane_id]));
+    commands.push(command(["select-pane", "-t", target.pane_id]));
+    commands.push(command(["copy-mode", "-t", target.pane_id]));
+
+    if let Some(plan) = target
+        .exact_line_no
+        .and_then(|line_no| bounds.and_then(|raw| parse_copy_plan(raw, line_no)))
+    {
+        let scroll = plan.scroll.to_string();
+        commands.push(command([
+            "send-keys",
+            "-t",
+            target.pane_id,
+            "-X",
+            "goto-line",
+            scroll.as_str(),
+        ]));
+        if plan.residual != 0 {
+            let direction = if plan.residual > 0 {
+                "cursor-down"
+            } else {
+                "cursor-up"
+            };
+            let count = plan.residual.unsigned_abs().to_string();
+            commands.push(command([
+                "send-keys",
+                "-t",
+                target.pane_id,
+                "-X",
+                "-N",
+                count.as_str(),
+                direction,
+            ]));
+        }
+        return;
+    }
+
+    let approx = target.raw_line_no.saturating_sub(5).max(1).to_string();
+    commands.push(command([
+        "send-keys",
+        "-t",
+        target.pane_id,
+        "-X",
+        "goto-line",
+        approx.as_str(),
+    ]));
+    let needle = trim_prefix_chars(target.text, 80);
+    let search_text = needle.trim_start_matches('-');
+    if search_text.is_empty() {
+        let raw = target.raw_line_no.to_string();
+        commands.push(command([
+            "send-keys",
+            "-t",
+            target.pane_id,
+            "-X",
+            "goto-line",
+            raw.as_str(),
+        ]));
+    } else {
+        commands.push(command([
+            "send-keys",
+            "-t",
+            target.pane_id,
+            "-X",
+            "search-forward-text",
+            search_text,
+        ]));
+    }
+}
+
+fn command<const N: usize>(args: [&str; N]) -> Vec<OsString> {
+    args.into_iter().map(OsString::from).collect()
+}
+
 /// tmux copy mode's `goto-line` only sets the scroll offset; the cursor keeps
 /// the row the pane left it on. An exact jump therefore needs the offset plus a
 /// correction for the rows between that cursor row and the target row.
@@ -195,12 +330,18 @@ fn copy_plan(pane_id: &str, history_line_no: usize) -> Option<CopyPlan> {
         "-p",
         "-t",
         pane_id,
-        "#{history_size},#{pane_height},#{copy_cursor_y}",
+        "#{history_size},#{pane_height},#{copy_cursor_y},#{cursor_y}",
     ])?;
+    parse_copy_plan(&output, history_line_no)
+}
+
+fn parse_copy_plan(output: &str, history_line_no: usize) -> Option<CopyPlan> {
     let mut fields = output.split(',');
     let history_size = fields.next()?.parse::<usize>().ok()?;
     let pane_height = fields.next()?.parse::<usize>().ok()?;
-    let cursor_y = fields.next()?.parse::<usize>().ok()?;
+    let copy_cursor_y = fields.next().and_then(|value| value.parse::<usize>().ok());
+    let pane_cursor_y = fields.next().and_then(|value| value.parse::<usize>().ok());
+    let cursor_y = copy_cursor_y.or(pane_cursor_y)?;
     plan_from_bounds(history_size, pane_height, cursor_y, history_line_no)
 }
 
@@ -292,7 +433,18 @@ fn clipboard_commands() -> &'static [ClipboardCommand] {
 
 #[cfg(test)]
 mod tests {
-    use super::{history_line_no, plan_from_bounds};
+    use super::{history_line_no, parse_copy_plan, plan_from_bounds};
+
+    #[test]
+    fn parses_copy_plan_with_copy_cursor_or_pane_cursor_fallback() {
+        // Uses copy_cursor_y when present, including row 0.
+        let plan = parse_copy_plan("93,8,0,7", 50).unwrap();
+        assert_eq!((plan.scroll, plan.residual), (44, 0));
+
+        // Falls back to pane cursor_y when copy_cursor_y is empty (not yet in copy mode).
+        let plan = parse_copy_plan("93,8,,2", 50).unwrap();
+        assert_eq!((plan.scroll, plan.residual), (46, 0));
+    }
 
     /// The absolute grid row the cursor ends on once the plan is applied.
     fn landed_row(

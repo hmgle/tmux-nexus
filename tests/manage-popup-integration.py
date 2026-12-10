@@ -7,6 +7,7 @@ import os
 import pty
 import select
 import shlex
+import shutil
 import statistics
 import struct
 import subprocess
@@ -339,6 +340,83 @@ with tempfile.TemporaryDirectory(prefix="tnx-manager-ui-") as directory:
             "history search jump to origin pane",
         )
         tmux("send-keys", "-t", origin, "-X", "cancel")
+
+        # Regression: switching to or jumping into another pane in the SAME window
+        # (both unzoomed and zoomed) must activate the target pane after the popup
+        # closes, even on tmux builds where display-popup creates a modal floating pane.
+        sleep_bin = shutil.which("sleep")
+        assert sleep_bin is not None, "sleep executable not found"
+        fake_nvim = tools / "nvim"
+        fake_nvim.symlink_to(sleep_bin)
+        tmux("select-window", "-t", origin)
+        tmux("select-pane", "-t", origin)
+        sibling = tmux(
+            "split-window",
+            "-d",
+            "-t",
+            origin,
+            "-P",
+            "-F",
+            "#{pane_id}",
+            f"printf '\\033[10;1HPREVIEW_MANAGER_SIBLING'; exec {shlex.quote(str(fake_nvim))} 120",
+        )
+        wait(
+            lambda: tmux("display-message", "-p", "-t", sibling, "#{pane_current_command}") == "nvim"
+            and "PREVIEW_MANAGER_SIBLING" in tmux("capture-pane", "-p", "-t", sibling),
+            "same-window nvim sibling pane ready",
+        )
+        assert tmux("display-message", "-p", "-t", origin, "#{window_id}") == tmux(
+            "display-message", "-p", "-t", sibling, "#{window_id}"
+        )
+
+        bind_picker("pane", "switch")
+        for zoomed in (False, True):
+            tmux("select-window", "-t", origin)
+            tmux("select-pane", "-t", origin)
+            if zoomed:
+                tmux("resize-pane", "-Z", "-t", origin)
+                assert tmux("display-message", "-p", "-t", origin, "#{window_zoomed_flag}") == "1"
+            done.unlink(missing_ok=True)
+            output.clear()
+            os.write(master, b"\x02f")
+            wait(lambda: b"pane>" in output, f"same-window pane picker (zoomed={zoomed})")
+            os.write(master, b"[nvim]")
+            wait(
+                lambda: b"PREVIEW_MANAGER_SIBLING" in output,
+                f"same-window [nvim] preview (zoomed={zoomed})",
+            )
+            os.write(master, b"\r")
+            wait_closed(sibling)
+            assert tmux("display-message", "-p", "#{pane_id}") == sibling, (
+                f"same-window [nvim] switch stayed on wrong pane (zoomed={zoomed})"
+            )
+            assert tmux("display-message", "-p", "#{window_zoomed_flag}") == "0"
+            drain(0.02)
+
+        for zoomed in (False, True):
+            tmux("select-window", "-t", origin)
+            tmux("select-pane", "-t", origin)
+            if zoomed:
+                tmux("resize-pane", "-Z", "-t", origin)
+                assert tmux("display-message", "-p", "-t", origin, "#{window_zoomed_flag}") == "1"
+            output.clear()
+            os.write(master, b"\x02g")
+            wait(lambda: b"history>" in output, f"same-window history picker (zoomed={zoomed})")
+            output.clear()
+            os.write(master, b"PREVIEW_MANAGER_SIBLING")
+            wait(
+                lambda: b"1/" in output and b"PREVIEW_MANAGER_SIBLING" in output,
+                f"same-window history filter (zoomed={zoomed})",
+            )
+            os.write(master, b"\r")
+            wait(
+                lambda: tmux("display-message", "-p", "#{pane_id}") == sibling
+                and tmux("display-message", "-p", "-t", sibling, "#{pane_in_mode}") == "1",
+                f"same-window history jump to sibling (zoomed={zoomed})",
+            )
+            assert tmux("display-message", "-p", "#{window_zoomed_flag}") == "0"
+            tmux("send-keys", "-t", sibling, "-X", "cancel")
+            drain(0.02)
 
         p95 = sorted(times_prompt)[math.ceil(len(times_prompt) * 0.95) - 1]
         p95_prev = sorted(times_preview)[math.ceil(len(times_preview) * 0.95) - 1]

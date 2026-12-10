@@ -124,6 +124,8 @@ struct PaneEntry {
     session_id: String,
     window_id: String,
     pane_id: String,
+    floating: bool,
+    modal: bool,
     pane_path: String,
     host: String,
 }
@@ -132,6 +134,13 @@ struct PaneSnapshot {
     panes: Vec<PaneEntry>,
     current_session: String,
     current_pane: String,
+}
+
+struct LoadedManagerState {
+    config: ManagerConfig,
+    origin_pane: Option<String>,
+    popup_pane: Option<String>,
+    prefetched_panes: Option<PaneSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -198,7 +207,7 @@ pub fn run(args: ManageArgs) -> Result<()> {
 
     // Fast path: for `pane` category without env pane_format override, fetch
     // options + current pane + all formatted panes in ONE tmux IPC call.
-    let (config, detected_origin, prefetched_panes) = if args.category.as_deref() == Some("pane")
+    let loaded = if args.category.as_deref() == Some("pane")
         && env::var("TNX_MANAGER_PANE_FORMAT")
             .ok()
             .filter(|v| !v.is_empty())
@@ -206,25 +215,23 @@ pub fn run(args: ManageArgs) -> Result<()> {
     {
         load_config_and_pane_snapshot(&client, args.origin_pane.as_deref(), args.in_popup)?
     } else {
-        let (cfg, opt_origin) = ManagerConfig::load_with_origin(&client)?;
-        (
-            cfg,
-            args.origin_pane
-                .clone()
-                .filter(|v| !v.is_empty())
-                .or(if args.in_popup { opt_origin } else { None }),
-            None,
-        )
+        let (config, origin_pane, popup_pane) = ManagerConfig::load_with_popup_state(
+            &client,
+            args.origin_pane.as_deref(),
+            args.in_popup,
+        )?;
+        LoadedManagerState {
+            config,
+            origin_pane,
+            popup_pane,
+            prefetched_panes: None,
+        }
     };
 
-    let origin_pane = detected_origin.filter(|v| !v.is_empty());
-    let popup_pane = if args.in_popup {
-        env::var("TMUX_PANE")
-            .ok()
-            .filter(|id| !id.is_empty() && origin_pane.as_deref() != Some(id.as_str()))
-    } else {
-        None
-    };
+    let config = loaded.config;
+    let origin_pane = loaded.origin_pane.filter(|v| !v.is_empty());
+    let popup_pane = loaded.popup_pane;
+    let prefetched_panes = loaded.prefetched_panes;
 
     if args.category.as_deref() == Some("history") {
         let mut session = PickerSession::enter()?;
@@ -290,10 +297,60 @@ impl ManagerConfig {
         Self::from_options_output(&output)
     }
 
-    fn load_with_origin(client: &tmux::TmuxClient) -> Result<(Self, Option<String>)> {
-        let output = client.stdout(["show-options", "-gq"])?;
-        let origin = parse_origin_pane_option(&output);
-        Ok((Self::from_options_output(&output)?, origin))
+    fn load_with_popup_state(
+        client: &tmux::TmuxClient,
+        explicit_origin: Option<&str>,
+        in_popup: bool,
+    ) -> Result<(Self, Option<String>, Option<String>)> {
+        let env_pane = in_popup
+            .then(|| env::var("TMUX_PANE").ok())
+            .flatten()
+            .filter(|id| !id.is_empty());
+        let (options_text, pane_flags) = if let Some(pane) = env_pane.as_deref() {
+            let meta_fmt = format!("{META_SENTINEL}#{{pane_floating_flag}},#{{pane_modal_flag}}");
+            match client.stdout([
+                "show-options",
+                "-gq",
+                ";",
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                meta_fmt.as_str(),
+            ]) {
+                Ok(output) => {
+                    let mut opts = String::new();
+                    let mut flags = None;
+                    for line in output.lines() {
+                        if let Some(rest) = line.strip_prefix(META_SENTINEL) {
+                            flags = Some(rest.to_string());
+                        } else {
+                            opts.push_str(line);
+                            opts.push('\n');
+                        }
+                    }
+                    (opts, flags)
+                }
+                Err(_) => (client.stdout(["show-options", "-gq"])?, None),
+            }
+        } else {
+            (client.stdout(["show-options", "-gq"])?, None)
+        };
+
+        let config = Self::from_options_output(&options_text)?;
+        let origin_pane = explicit_origin
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                in_popup
+                    .then(|| parse_origin_pane_option(&options_text))
+                    .flatten()
+            });
+        let popup_pane = env_pane.zip(pane_flags).and_then(|(id, raw)| {
+            let (floating, modal) = tmux::parse_pane_flags(&raw);
+            tmux::is_floating_popup_pane(&id, origin_pane.as_deref(), floating, modal).then_some(id)
+        });
+        Ok((config, origin_pane, popup_pane))
     }
 
     fn from_options_output(output: &str) -> Result<Self> {
@@ -392,12 +449,12 @@ fn load_config_and_pane_snapshot(
     client: &tmux::TmuxClient,
     explicit_origin: Option<&str>,
     in_popup: bool,
-) -> Result<(ManagerConfig, Option<String>, Option<PaneSnapshot>)> {
+) -> Result<LoadedManagerState> {
     let display = format!(
         "#{{?#{{@tmux_nexus_manager_pane_format}},#S:#{{window_index}}.#{{pane_index}}: #{{E:@tmux_nexus_manager_pane_format}},{DEFAULT_PANE_FORMAT}}}"
     );
     let format = format!(
-        "#{{session_id}}\t#{{window_id}}\t#{{pane_id}}\t#{{pane_path}}\t#{{host}}\t{display}"
+        "#{{session_id}}\t#{{window_id}}\t#{{pane_id}}\t#{{pane_floating_flag}},#{{pane_modal_flag}}\t#{{pane_path}}\t#{{host}}\t{display}"
     );
     let meta_fmt = format!("{META_SENTINEL}#{{session_id}}\t#{{pane_id}}");
     let mut args: Vec<&str> = vec!["show-options", "-gq", ";", "display-message", "-p"];
@@ -447,20 +504,42 @@ fn load_config_and_pane_snapshot(
                 .flatten()
         });
     if !saw_meta {
-        return Ok((config, origin_pane, None));
+        return Ok(LoadedManagerState {
+            config,
+            origin_pane,
+            popup_pane: None,
+            prefetched_panes: None,
+        });
     }
 
+    let all_panes: Vec<PaneEntry> = pane_lines
+        .into_iter()
+        .filter_map(parse_pane_entry)
+        .collect();
     let popup_pane = if in_popup {
         env::var("TMUX_PANE")
             .ok()
-            .filter(|id| !id.is_empty() && origin_pane.as_deref() != Some(id.as_str()))
+            .filter(|id| !id.is_empty())
+            .and_then(|id| {
+                all_panes
+                    .iter()
+                    .find(|pane| pane.pane_id == id)
+                    .filter(|pane| {
+                        tmux::is_floating_popup_pane(
+                            &id,
+                            origin_pane.as_deref(),
+                            if pane.floating { "1" } else { "0" },
+                            if pane.modal { "1" } else { "0" },
+                        )
+                    })
+                    .map(|_| id)
+            })
     } else {
         None
     };
 
-    let panes: Vec<PaneEntry> = pane_lines
+    let panes: Vec<PaneEntry> = all_panes
         .into_iter()
-        .filter_map(parse_pane_entry)
         .filter(|pane| {
             popup_pane
                 .as_deref()
@@ -489,15 +568,16 @@ fn load_config_and_pane_snapshot(
         (meta_session, meta_pane)
     };
 
-    Ok((
+    Ok(LoadedManagerState {
         config,
         origin_pane,
-        Some(PaneSnapshot {
+        popup_pane,
+        prefetched_panes: Some(PaneSnapshot {
             panes,
             current_session,
             current_pane,
         }),
-    ))
+    })
 }
 
 fn select_category(context: &ManagerContext) -> Result<String> {
@@ -878,7 +958,7 @@ fn pane_snapshot(context: &ManagerContext) -> Result<PaneSnapshot> {
         .map(|format| format!("#S:#{{window_index}}.#{{pane_index}}: {format}"))
         .unwrap_or_else(|| DEFAULT_PANE_FORMAT.into());
     let format = format!(
-        "#{{session_id}}\t#{{window_id}}\t#{{pane_id}}\t#{{pane_path}}\t#{{host}}\t{display}"
+        "#{{session_id}}\t#{{window_id}}\t#{{pane_id}}\t#{{pane_floating_flag}},#{{pane_modal_flag}}\t#{{pane_path}}\t#{{host}}\t{display}"
     );
     let mut args: Vec<&str> = vec!["display-message", "-p"];
     if let Some(pane) = context.origin_pane.as_deref() {
@@ -923,10 +1003,11 @@ fn pane_snapshot(context: &ManagerContext) -> Result<PaneSnapshot> {
 }
 
 fn parse_pane_entry(line: &str) -> Option<PaneEntry> {
-    let mut fields = line.splitn(6, '\t');
+    let mut fields = line.splitn(7, '\t');
     let session_id = fields.next()?.to_string();
     let window_id = fields.next()?.to_string();
     let pane_id = fields.next()?.to_string();
+    let (floating_flag, modal_flag) = tmux::parse_pane_flags(fields.next()?);
     let pane_path = fields.next().unwrap_or_default().to_string();
     let host = fields.next().unwrap_or_default().to_string();
     let display = fields.next().unwrap_or_default();
@@ -935,6 +1016,8 @@ fn parse_pane_entry(line: &str) -> Option<PaneEntry> {
         session_id,
         window_id,
         pane_id,
+        floating: floating_flag == "1",
+        modal: modal_flag == "1",
         pane_path,
         host,
     })
@@ -1372,11 +1455,13 @@ mod tests {
         assert_eq!(window.window_id, "@2");
 
         let pane = parse_pane_entry(
-            "$1\t@2\t%3\tfile://devbox/srv/app\tlocalbox\twork:api:1.0: [editor:vim] zsh",
+            "$1\t@2\t%3\t0,0\tfile://devbox/srv/app\tlocalbox\twork:api:1.0: [editor:vim] zsh",
         )
         .unwrap();
         assert_eq!(pane.row.id, "%3");
         assert_eq!(pane.pane_id, "%3");
+        assert!(!pane.floating);
+        assert!(!pane.modal);
         assert_eq!(pane.pane_path, "file://devbox/srv/app");
         assert_eq!(pane.host, "localbox");
     }

@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 
 use super::{
     choose, client_switch_commands, command, destructive_tmux, pane_snapshot, prompt_text,
-    resolve_action, rows, selected_rows, session_entries, window_entries, ManagerContext,
-    PaneEntry, PaneSnapshot, Row, SessionEntry, WindowEntry,
+    resolve_action, rows, selected_rows, session_entries, window_entries, window_target,
+    ManagerContext, PaneEntry, PaneSnapshot, Row, SessionEntry, WindowEntry,
 };
 
 pub(super) fn run_session(action: Option<&str>, context: &ManagerContext) -> Result<()> {
@@ -15,9 +15,15 @@ pub(super) fn run_session(action: Option<&str>, context: &ManagerContext) -> Res
     }
     if action == "new" {
         if let Some(name) = prompt_text(context, "new session> ", "Enter a new session name")? {
-            let mut commands = vec![command(["new-session", "-d", "-s", name.as_str()])];
-            commands.extend(client_switch_commands(&name));
-            context.tmux.run_commands(&commands)?;
+            context
+                .tmux
+                .run(["new-session", "-d", "-s", name.as_str()])?;
+            let switch = client_switch_commands(&name);
+            if !switch.is_empty() {
+                context
+                    .tmux
+                    .run_or_defer_after_popup(context.popup_pane.as_deref(), &switch)?;
+            }
         }
         return Ok(());
     }
@@ -63,7 +69,7 @@ pub(super) fn run_session(action: Option<&str>, context: &ManagerContext) -> Res
             if commands.is_empty() {
                 Ok(())
             } else {
-                client.run_commands(&commands)
+                client.run_or_defer_after_popup(context.popup_pane.as_deref(), &commands)
             }
         }
         "rename" => {
@@ -176,13 +182,16 @@ pub(super) fn run_window(action: Option<&str>, context: &ManagerContext) -> Resu
     let client = &context.tmux;
     match action.as_str() {
         "switch" => {
-            let mut commands = client_switch_commands(&selected[0].session_id);
+            let mut commands = Vec::new();
+            if selected[0].session_id != current_session {
+                commands.extend(client_switch_commands(&selected[0].session_id));
+            }
             commands.push(command([
                 "select-window",
                 "-t",
                 selected[0].row.id.as_str(),
             ]));
-            client.run_commands(&commands)
+            client.run_or_defer_after_popup(context.popup_pane.as_deref(), &commands)
         }
         "rename" => {
             if let Some(name) = prompt_text(context, "rename window> ", "Enter a new name")? {
@@ -300,14 +309,17 @@ pub(super) fn run_pane(action: Option<&str>, context: &ManagerContext) -> Result
     let client = &context.tmux;
     match action.as_str() {
         "switch" => {
-            let mut commands = client_switch_commands(&selected[0].session_id);
+            let mut commands = Vec::new();
+            if selected[0].session_id != current_session {
+                commands.extend(client_switch_commands(&selected[0].session_id));
+            }
             commands.push(command([
                 "select-window",
                 "-t",
-                selected[0].window_id.as_str(),
+                &window_target(&selected[0].session_id, &selected[0].window_id),
             ]));
             commands.push(command(["select-pane", "-t", selected[0].pane_id.as_str()]));
-            client.run_commands(&commands)
+            client.run_or_defer_after_popup(context.popup_pane.as_deref(), &commands)
         }
         "break" => client.run([
             "break-pane",
