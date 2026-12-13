@@ -231,6 +231,14 @@ def run_tests() -> None:
             assert "line-alpha" in hit["before"]
             assert "line-gamma" in hit["after"]
 
+            # Bound context by actual pane size even for the largest CLI value.
+            wide = json.loads(env.tnx(
+                "search", "--json", "-C", str(2 * sys.maxsize + 1), "--limit", "1",
+                "--command", "sh", "--exclude-self", "boom-needle", pane=origin_pane,
+            ).stdout)
+            assert len(wide["matches"]) == 1 and wide["matches"][0]["pane_id"] == worker_pane
+            assert "line-gamma" in wide["matches"][0]["after"]
+
             # Empty JSON search still exits 0 with valid JSON.
             empty_search = json.loads(
                 env.tnx("search", "--json", "definitely-missing-xyz-999", pane=origin_pane).stdout

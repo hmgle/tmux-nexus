@@ -372,7 +372,7 @@ fn run_search(args: SearchArgs) -> Result<()> {
             .then(|| env::var("TMUX_PANE").ok())
             .flatten()
             .filter(|v| !v.is_empty());
-        let commands = parse_csv_list(args.command.as_deref());
+        let commands = ctl::parse_csv(args.command.as_deref());
         let index = capture::build_index_filtered(
             &config,
             args.target_pane.as_deref(),
@@ -625,22 +625,13 @@ struct SearchJsonMatch<'a> {
     after: Vec<&'a str>,
 }
 
-fn parse_csv_list(raw: Option<&str>) -> Vec<String> {
-    raw.unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
 fn run_search_json(args: &SearchArgs, config: &Config, query: Option<&str>) -> Result<()> {
     let exclude = args
         .exclude_self
         .then(|| env::var("TMUX_PANE").ok())
         .flatten()
         .filter(|v| !v.is_empty());
-    let commands = parse_csv_list(args.command.as_deref());
+    let commands = ctl::parse_csv(args.command.as_deref());
     let index = capture::build_index_filtered(
         config,
         args.target_pane.as_deref(),
@@ -682,7 +673,7 @@ fn run_search_json(args: &SearchArgs, config: &Config, query: Option<&str>) -> R
         };
         let after = if args.context > 0 {
             let start = (record.line_index + 1).min(pane.lines.len());
-            let end = (record.line_index + 1 + args.context).min(pane.lines.len());
+            let end = start.saturating_add(args.context).min(pane.lines.len());
             pane.lines[start..end].iter().map(String::as_str).collect()
         } else {
             Vec::new()
@@ -706,12 +697,7 @@ fn run_search_json(args: &SearchArgs, config: &Config, query: Option<&str>) -> R
         truncated,
         matches,
     };
-    let stdout = io::stdout();
-    let mut writer = BufWriter::new(stdout.lock());
-    serde_json::to_writer(&mut writer, &output)?;
-    writeln!(writer)?;
-    writer.flush()?;
-    Ok(())
+    ctl::write_json(&output)
 }
 
 fn build_search_item(index: &SearchIndex, record_id: usize) -> Option<PickerItem> {
