@@ -132,6 +132,21 @@ def run_tests() -> None:
             active_pane = env.tmux("display-message", "-p", "-t", "work:main", "#{pane_id}").stdout.strip()
             assert active_pane == origin_pane, f"spawn stole focus: {active_pane} != {origin_pane}"
 
+            # new-window must resolve the pane's session and preserve literal argv.
+            window = json.loads(env.tnx(
+                "ctl", "spawn", "--window", "--json", "--name", "new;",
+                "--", "sh", "-c", 'echo "$1"; exec sh', "sh", "literal;",
+                pane=origin_pane,
+            ).stdout)
+            assert window["session_id"] == spawn_data["session_id"]
+            assert window["window_id"] != spawn_data["window_id"]
+            wait_until(
+                lambda: "literal;" in env.tmux("capture-pane", "-pt", window["pane_id"]).stdout,
+                "literal semicolon",
+            )
+            assert env.tmux("display-message", "-p", "#{pane_id}").stdout.strip() == origin_pane
+            env.tmux("kill-pane", "-t", window["pane_id"])
+
             # Emit OSC 7 remote path + multi-line content in worker pane.
             env.tmux(
                 "send-keys",
@@ -184,11 +199,11 @@ def run_tests() -> None:
             # 3. `tnx ctl tag` updates and clears role/note.
             tag_data = json.loads(
                 env.tnx(
-                    "ctl", "tag", worker_pane, "--clear-role", "--note", "renamed", "--json"
+                    "ctl", "tag", worker_pane, "--clear-role", "--note", "renamed;", "--json"
                 ).stdout
             )
             assert "role" not in tag_data
-            assert tag_data["note"] == "renamed"
+            assert tag_data["note"] == "renamed;"
 
             # 4. `tnx search --json --context 1 --exclude-self`
             search_data = json.loads(
@@ -273,6 +288,8 @@ def run_tests() -> None:
 
             # 7d. Refuse synchronize-panes target.
             env.tmux("set-window-option", "-t", worker_pane, "synchronize-panes", "on")
+            no_caller = env.tnx("ctl", "spawn", "--", "sh", check=False)
+            assert no_caller.returncode != 0 and "synchronized input" in no_caller.stderr
             bad_sync = env.tnx(
                 "ctl", "send", worker_pane, "--text", "echo hi", pane=origin_pane, check=False
             )

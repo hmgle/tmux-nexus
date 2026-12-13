@@ -9,6 +9,16 @@ use anyhow::{Context, Result};
 
 use crate::util::version_at_least;
 
+pub fn escape_tmux_arg(arg: &str) -> String {
+    // tmux treats a trailing unescaped ';' on a CLI argument as a command
+    // separator and strips one '\' before a trailing ';'.
+    if let Some(prefix) = arg.strip_suffix(';') {
+        format!("{prefix}\\;")
+    } else {
+        arg.into()
+    }
+}
+
 pub fn have(program: &str) -> bool {
     which::which(program).is_ok()
 }

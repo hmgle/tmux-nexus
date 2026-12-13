@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use serde::Serialize;
 
-use crate::tmux;
+use crate::tmux::{self, escape_tmux_arg};
 
 use super::{non_empty, validate_pane_id, write_json};
 
@@ -98,83 +98,71 @@ pub fn run_spawn(client: &tmux::TmuxClient, args: SpawnArgs) -> Result<()> {
     let cwd = resolve_cwd(args.cwd)?;
     let escaped_cwd = escape_tmux_format(&cwd);
 
-    let target = match args.target.as_deref() {
-        Some(target) => {
-            validate_pane_id(target)?;
-            Some(target.to_string())
-        }
-        None => env::var("TMUX_PANE").ok().filter(|v| !v.is_empty()),
-    };
-
-    if !args.window && !args.allow_sync {
-        if let Some(target_pane) = target.as_deref() {
-            let sync = client
-                .stdout([
-                    "display-message",
-                    "-p",
-                    "-t",
-                    target_pane,
-                    "#{synchronize-panes}",
-                ])
-                .with_context(|| format!("target pane {target_pane} is not reachable"))?;
-            if sync.trim() != "0" {
-                bail!(
-                    "synchronized input is enabled in target pane {target_pane} (use --allow-sync to override)"
-                );
-            }
-        }
+    let target = args
+        .target
+        .or_else(|| env::var("TMUX_PANE").ok().filter(|v| !v.is_empty()));
+    let mut query = vec!["display-message", "-p"];
+    if let Some(target) = target.as_deref() {
+        query.extend(["-t", validate_pane_id(target)?]);
+    }
+    query.push("#{pane_id}\t#{session_id}\t#{synchronize-panes}");
+    let raw = client
+        .stdout(query)
+        .context("failed to resolve spawn target")?;
+    let mut fields = raw.trim_end_matches(['\r', '\n']).split('\t');
+    let pane = fields.next().unwrap_or_default();
+    let session = fields.next().unwrap_or_default();
+    if pane.is_empty() || session.is_empty() || target.as_deref().is_some_and(|id| id != pane) {
+        bail!("spawn target does not exist");
+    }
+    if !args.window && !args.allow_sync && fields.next() != Some("0") {
+        bail!("synchronized input is enabled in target pane {pane} (use --allow-sync to override)");
     }
 
-    let mut tmux_args: Vec<OsString> = Vec::new();
+    // new-window takes a session and optional window index, never a pane ID.
+    let (command, destination) = if args.window {
+        ("new-window", format!("{session}:"))
+    } else {
+        ("split-window", pane.to_string())
+    };
+    let mut tmux_args: Vec<OsString> = vec![
+        command.into(),
+        "-P".into(),
+        "-F".into(),
+        "#{pane_id}\t#{window_id}\t#{session_id}".into(),
+        "-c".into(),
+        OsString::from(escape_tmux_arg(&escaped_cwd)),
+        "-t".into(),
+        destination.into(),
+    ];
+    if !args.focus {
+        tmux_args.push("-d".into());
+    }
     if args.window {
-        tmux_args.push("new-window".into());
-        if !args.focus {
-            tmux_args.push("-d".into());
-        }
-        tmux_args.extend([
-            "-P".into(),
-            "-F".into(),
-            "#{pane_id}\t#{window_id}\t#{session_id}".into(),
-            "-c".into(),
-            escaped_cwd.into(),
-        ]);
         if let Some(name) = args.name.as_deref() {
-            tmux_args.push("-n".into());
-            tmux_args.push(name.into());
-        }
-        if let Some(target_pane) = target.as_deref() {
-            tmux_args.push("-t".into());
-            tmux_args.push(target_pane.into());
+            tmux_args.extend(["-n".into(), OsString::from(escape_tmux_arg(name))]);
         }
     } else {
-        tmux_args.push("split-window".into());
-        if !args.focus {
-            tmux_args.push("-d".into());
-        }
         if args.horizontal {
             tmux_args.push("-h".into());
         } else if args.vertical {
             tmux_args.push("-v".into());
         }
         if let Some(size) = args.size.as_deref() {
-            tmux_args.push("-l".into());
-            tmux_args.push(size.into());
-        }
-        tmux_args.extend([
-            "-P".into(),
-            "-F".into(),
-            "#{pane_id}\t#{window_id}\t#{session_id}".into(),
-            "-c".into(),
-            escaped_cwd.into(),
-        ]);
-        if let Some(target_pane) = target.as_deref() {
-            tmux_args.push("-t".into());
-            tmux_args.push(target_pane.into());
+            tmux_args.extend(["-l".into(), OsString::from(escape_tmux_arg(size))]);
         }
     }
 
-    for arg in &args.command {
-        tmux_args.push(arg.into());
+    tmux_args.push("--".into());
+    if let [program] = args.command.as_slice() {
+        // tmux interprets a single argument as a shell command.
+        tmux_args.push(format!("exec {}", shell_words::quote(program)).into());
+    } else {
+        tmux_args.extend(
+            args.command
+                .iter()
+                .map(|arg| OsString::from(escape_tmux_arg(arg))),
+        );
     }
 
     let raw = client
@@ -196,7 +184,7 @@ pub fn run_spawn(client: &tmux::TmuxClient, args: SpawnArgs) -> Result<()> {
             "-t",
             pane_id.as_str(),
             "@tnx_role",
-            role,
+            &escape_tmux_arg(role),
         ])?;
     }
     if let Some(note) = args.note.as_deref().and_then(non_empty) {
@@ -206,7 +194,7 @@ pub fn run_spawn(client: &tmux::TmuxClient, args: SpawnArgs) -> Result<()> {
             "-t",
             pane_id.as_str(),
             "@tnx_note",
-            note,
+            &escape_tmux_arg(note),
         ])?;
     }
 
@@ -258,7 +246,7 @@ pub fn run_tag(client: &tmux::TmuxClient, args: TagArgs) -> Result<()> {
             "-t",
             args.pane.as_str(),
             "@tnx_role",
-            role,
+            &escape_tmux_arg(role),
         ])?;
     }
 
@@ -271,7 +259,7 @@ pub fn run_tag(client: &tmux::TmuxClient, args: TagArgs) -> Result<()> {
             "-t",
             args.pane.as_str(),
             "@tnx_note",
-            note,
+            &escape_tmux_arg(note),
         ])?;
     }
 

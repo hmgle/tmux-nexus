@@ -7,10 +7,9 @@ use super::{
     popup_command,
     rendering::{expand_tabs, string_width, true_position, visual_slice},
     terminal::read_key,
-    tmux_tab_mode_from_version,
-    window::escape_tmux_arg,
-    HintTarget, Match, MotionArgs, MotionKind, Pane, TabMode,
+    tmux_tab_mode_from_version, HintTarget, Match, MotionArgs, MotionKind, Pane, TabMode,
 };
+use crate::tmux::escape_tmux_arg;
 use crate::{tmux, types::CaseMode};
 use std::{
     path::Path,
