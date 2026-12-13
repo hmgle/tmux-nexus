@@ -153,6 +153,22 @@ def run_tests() -> None:
             assert env.tmux("display-message", "-p", "#{pane_id}").stdout.strip() == origin_pane
             env.tmux("kill-pane", "-t", window["pane_id"])
 
+            # Versioned Python with a flag before its script is a foreground wrapper.
+            wrapper = tmpdir / "codex"
+            wrapper.write_text("import time; time.sleep(30)\n")
+            wrapped = env.tnx(
+                "ctl", "spawn", "--window", "--", sys.executable, "-u", str(wrapper),
+                pane=origin_pane,
+            ).stdout.strip()
+            wait_until(
+                lambda: env.tnx(
+                    "ctl", "send", wrapped, "--dry-run", "--expect-cmd", "codex",
+                    "--match-procs", "--text", "wrapped", pane=origin_pane, check=False,
+                ).returncode == 0,
+                "Python foreground wrapper",
+            )
+            env.tmux("kill-pane", "-t", wrapped)
+
             # Emit OSC 7 remote path + multi-line content in worker pane.
             env.tmux(
                 "send-keys",

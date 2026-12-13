@@ -162,17 +162,37 @@ fn process_matches(proc: &ProcessInfo, needle: &str) -> bool {
     }
     // Only inspect the script position of an interpreter. An arbitrary
     // argument (e.g. "vim codex" or "sh -c agy") is not an executable.
-    let interpreter = Path::new(&proc.comm).file_name().and_then(|s| s.to_str());
-    if !matches!(
-        interpreter,
-        Some("node" | "nodejs" | "bun" | "python" | "python3" | "sh" | "bash" | "zsh")
-    ) {
+    // Node can rename its main thread to MainThread, so use argv[0] to
+    // identify the interpreter. Skip only known switches taking no value.
+    let mut args = proc.args.split_whitespace();
+    let Some(program) = args.next().and_then(|s| Path::new(s).file_name()?.to_str()) else {
+        return false;
+    };
+    let python = program
+        .strip_prefix("python")
+        .is_some_and(|v| v.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    let node = matches!(program, "node" | "nodejs" | "bun");
+    if !(python || node || matches!(program, "sh" | "bash" | "zsh")) {
         return false;
     }
-    proc.args
-        .split_whitespace()
-        .nth(1)
-        .is_some_and(|script| !script.starts_with('-') && basename_matches(script, needle))
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return args
+                .next()
+                .is_some_and(|script| basename_matches(script, needle));
+        }
+        if (node
+            && matches!(
+                arg,
+                "--no-warnings" | "--enable-source-maps" | "--trace-warnings"
+            ))
+            || (python && matches!(arg, "-u" | "-B" | "-E" | "-I" | "-O" | "-OO" | "-s" | "-S"))
+        {
+            continue;
+        }
+        return !arg.starts_with('-') && basename_matches(arg, needle);
+    }
+    false
 }
 
 fn basename_matches(token: &str, needle: &str) -> bool {
@@ -208,6 +228,24 @@ mod tests {
             &["agy".into(), "codex".into()],
             true
         ));
+    }
+
+    #[test]
+    fn recognizes_script_positions_without_matching_evaluated_code() {
+        for (command, expected) in [
+            ("MainThread /opt/node --no-warnings /tmp/codex", true),
+            ("python3.14 /opt/python3.14 -u /tmp/codex", true),
+            ("node node --eval codex", false),
+            ("python3 python3 -u -m codex", false),
+            ("sh sh -c codex", false),
+        ] {
+            let tree = ProcessTable::parse(&format!("100 1 100 100 {command}")).subtree(100);
+            assert_eq!(
+                matches_command("wrapper", &tree, &["codex".into()], true),
+                expected,
+                "{command}"
+            );
+        }
     }
 
     #[test]
