@@ -8,9 +8,9 @@ use serde::Serialize;
 use crate::{capture, tmux, util};
 
 use super::{
-    non_empty, parse_commands,
+    parse_commands,
     procs::{matches_command, ProcessInfo, ProcessTable},
-    validate_pane_id, write_json, CtlScope, HookState,
+    tag_value, validate_pane_id, write_json, CtlScope, HookState,
 };
 
 #[derive(Clone, Debug, Args)]
@@ -326,8 +326,8 @@ pub(crate) fn parse_pane_row(line: &str, self_pane: Option<&str>) -> Option<Pane
     let bracket_paste = parts.next() == Some("1");
     let floating = parts.next() == Some("1");
     let modal = parts.next() == Some("1");
-    let role = non_empty(parts.next().unwrap_or_default()).map(ToOwned::to_owned);
-    let note = non_empty(parts.next().unwrap_or_default()).map(ToOwned::to_owned);
+    let role = tag_value(parts.next().unwrap_or_default()).map(ToOwned::to_owned);
+    let note = tag_value(parts.next().unwrap_or_default()).map(ToOwned::to_owned);
     let tnj_seq = parts.next().unwrap_or_default();
     let tnj_ts = parts.next().unwrap_or_default();
     let tnj_agent = parts.next().unwrap_or_default();

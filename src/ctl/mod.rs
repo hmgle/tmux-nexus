@@ -128,7 +128,7 @@ fn metadata_format(fields: &[&str]) -> String {
             | "@tnj_agent"
             | "@tnj_kind"
             | "@tnj_event"
-            | "@tnj_summary" => format!("#{{s|~|~7E|;s|\t|~09|;s|\n|~0A|:{field}}}"),
+            | "@tnj_summary" => format!("#{{s|~|~7E|;s|\t|~09|;s|\n|~0A|;s|\r|~0D|:{field}}}"),
             _ => format!("#{{{field}}}"),
         })
         .collect::<Vec<_>>()
@@ -141,6 +141,7 @@ fn decode_metadata(row: &str) -> Vec<String> {
             field
                 .replace("~09", "\t")
                 .replace("~0A", "\n")
+                .replace("~0D", "\r")
                 .replace("~7E", "~")
         })
         .collect()
@@ -154,6 +155,10 @@ pub(crate) fn validate_pane_id(value: &str) -> Result<&str> {
         bail!("use the stable tmux pane ID, e.g. %42 (got '{value}')");
     }
     Ok(value)
+}
+
+fn tag_value(value: &str) -> Option<&str> {
+    (!value.trim().is_empty()).then_some(value)
 }
 
 pub(crate) fn non_empty(value: &str) -> Option<&str> {

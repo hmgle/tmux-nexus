@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::tmux::{self, escape_tmux_arg};
 
-use super::{non_empty, validate_pane_id, write_json};
+use super::{tag_value, validate_pane_id, write_json};
 
 #[derive(Clone, Debug, Args)]
 pub struct SpawnArgs {
@@ -187,7 +187,7 @@ pub fn run_spawn(client: &tmux::TmuxClient, args: SpawnArgs) -> Result<()> {
         bail!("tmux did not return a pane ID");
     }
 
-    if let Some(role) = args.role.as_deref().and_then(non_empty) {
+    if let Some(role) = args.role.as_deref().and_then(tag_value) {
         client.run([
             "set-option",
             "-p",
@@ -197,7 +197,7 @@ pub fn run_spawn(client: &tmux::TmuxClient, args: SpawnArgs) -> Result<()> {
             &escape_tmux_arg(role),
         ])?;
     }
-    if let Some(note) = args.note.as_deref().and_then(non_empty) {
+    if let Some(note) = args.note.as_deref().and_then(tag_value) {
         client.run([
             "set-option",
             "-p",
@@ -217,12 +217,12 @@ pub fn run_spawn(client: &tmux::TmuxClient, args: SpawnArgs) -> Result<()> {
             role: args
                 .role
                 .as_deref()
-                .and_then(non_empty)
+                .and_then(tag_value)
                 .map(ToOwned::to_owned),
             note: args
                 .note
                 .as_deref()
-                .and_then(non_empty)
+                .and_then(tag_value)
                 .map(ToOwned::to_owned),
         });
     }
@@ -283,8 +283,8 @@ pub fn run_tag(client: &tmux::TmuxClient, args: TagArgs) -> Result<()> {
     let line = raw.trim_end_matches(['\r', '\n']);
     let fields = super::decode_metadata(line);
     let mut parts = fields.iter().map(String::as_str);
-    let role = non_empty(parts.next().unwrap_or_default()).map(ToOwned::to_owned);
-    let note = non_empty(parts.next().unwrap_or_default()).map(ToOwned::to_owned);
+    let role = tag_value(parts.next().unwrap_or_default()).map(ToOwned::to_owned);
+    let note = tag_value(parts.next().unwrap_or_default()).map(ToOwned::to_owned);
 
     if args.json {
         return write_json(&TagJsonOutput {

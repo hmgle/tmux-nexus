@@ -235,11 +235,11 @@ def run_tests() -> None:
             # 3. `tnx ctl tag` updates and clears role/note.
             tag_data = json.loads(
                 env.tnx(
-                    "ctl", "tag", worker_pane, "--clear-role", "--note", "renamed;\n~0A\tend;", "--json"
+                    "ctl", "tag", worker_pane, "--clear-role", "--note", "renamed;\n~0A\tend;\r", "--json"
                 ).stdout
             )
             assert "role" not in tag_data
-            assert tag_data["note"] == "renamed;\n~0A\tend;"
+            assert tag_data["note"] == "renamed;\n~0A\tend;\r"
 
             # 4. `tnx search --json --context 1 --exclude-self`
             search_data = json.loads(
