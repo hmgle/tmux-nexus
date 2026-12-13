@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use tempfile::{Builder, NamedTempFile};
 
 use super::{overlay_args, MotionArgs};
-use crate::tmux::TmuxClient;
+use crate::tmux::{escape_tmux_arg, TmuxClient};
 
 const CLIENT_FORMAT: &str = "#{client_name}\t#{client_pid}\t#{window_id}";
 const PANE_FORMAT: &str = "#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_signal}\t#{pane_title}";
@@ -289,7 +289,7 @@ pub(super) fn run(
             snapshot_path,
         )
         .into_iter()
-        .map(|arg| escape_tmux_arg(&arg)),
+        .map(|arg| OsString::from(escape_tmux_arg(&arg))),
     );
     spawn.extend(["--ready-title".into(), title.clone().into()]);
     spawn.extend(["--ready-file".into(), ready.path().as_os_str().to_owned()]);
@@ -346,14 +346,4 @@ pub(super) fn run(
 
 fn strings(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
-}
-
-pub(super) fn escape_tmux_arg(arg: &str) -> OsString {
-    // tmux treats a trailing unescaped ';' on a CLI argument as a command
-    // separator and strips one '\' before a trailing ';'.
-    if let Some(prefix) = arg.strip_suffix(';') {
-        format!("{prefix}\\;").into()
-    } else {
-        arg.into()
-    }
 }

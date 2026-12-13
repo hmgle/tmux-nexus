@@ -1023,12 +1023,6 @@ fn parse_pane_entry(line: &str) -> Option<PaneEntry> {
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct PanePath<'a> {
-    authority: &'a str,
-    path: &'a str,
-}
-
 const REMOTE_CONTEXT_MAX_WIDTH: usize = 48;
 
 fn render_pane_context(pane_path: &str, host: &str, mode: PaneRemoteMode) -> Option<String> {
@@ -1036,81 +1030,19 @@ fn render_pane_context(pane_path: &str, host: &str, mode: PaneRemoteMode) -> Opt
         return None;
     }
 
-    let parsed = parse_pane_path(pane_path)?;
-    let local = is_local_authority(parsed.authority, host);
+    let parsed = crate::util::parse_pane_path(pane_path)?;
+    let local = crate::util::is_local_authority(parsed.authority, host);
     if mode == PaneRemoteMode::Auto && local {
         return None;
     }
 
-    let path = percent_decode(parsed.path).unwrap_or_else(|| parsed.path.to_string());
+    let path = crate::util::percent_decode(parsed.path).unwrap_or_else(|| parsed.path.to_string());
     let context = if parsed.authority.is_empty() {
         path
     } else {
         format!("{}:{}", parsed.authority, path)
     };
     Some(truncate_display(&context, REMOTE_CONTEXT_MAX_WIDTH))
-}
-
-fn parse_pane_path(value: &str) -> Option<PanePath<'_>> {
-    let value = value.strip_prefix("file://")?;
-    let separator = value.find('/')?;
-    Some(PanePath {
-        authority: &value[..separator],
-        path: &value[separator..],
-    })
-}
-
-fn is_local_authority(authority: &str, host: &str) -> bool {
-    let authority = authority.trim_end_matches('.');
-    if authority.is_empty() || authority.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-
-    let host = host.trim_end_matches('.');
-    if host.is_empty() {
-        return false;
-    }
-
-    authority.eq_ignore_ascii_case(host)
-        || authority.eq_ignore_ascii_case(short_hostname(host))
-        || short_hostname(authority).eq_ignore_ascii_case(host)
-}
-
-fn short_hostname(host: &str) -> &str {
-    host.split('.').next().unwrap_or(host)
-}
-
-fn percent_decode(value: &str) -> Option<String> {
-    let bytes = value.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'%' {
-            output.push(bytes[index]);
-            index += 1;
-            continue;
-        }
-
-        if index + 2 >= bytes.len() {
-            output.push(b'%');
-            index += 1;
-            continue;
-        }
-
-        let Some(high) = (bytes[index + 1] as char).to_digit(16) else {
-            output.push(b'%');
-            index += 1;
-            continue;
-        };
-        let Some(low) = (bytes[index + 2] as char).to_digit(16) else {
-            output.push(b'%');
-            index += 1;
-            continue;
-        };
-        output.push((high * 16 + low) as u8);
-        index += 3;
-    }
-    String::from_utf8(output).ok()
 }
 
 fn truncate_display(value: &str, max_width: usize) -> String {

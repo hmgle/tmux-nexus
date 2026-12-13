@@ -1,6 +1,7 @@
 use std::{
     env,
     ffi::OsString,
+    fmt,
     fs::File,
     io::{self, BufWriter, Write},
     path::PathBuf,
@@ -10,10 +11,12 @@ use std::{
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
 
 use crate::{
     action, capture,
     config::{Config, ConfigOverrides},
+    ctl,
     index::{self, SearchIndex},
     manage, motion,
     picker::{
@@ -23,6 +26,40 @@ use crate::{
     preview, search, tmux,
     types::{ActionKind, CaseMode, Scope, SearchMode},
 };
+
+#[derive(Debug)]
+pub struct ExitError {
+    pub code: i32,
+    pub message: Option<String>,
+}
+
+impl ExitError {
+    pub fn silent(code: i32) -> Self {
+        Self {
+            code,
+            message: None,
+        }
+    }
+
+    pub fn with_message(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: Some(message.into()),
+        }
+    }
+}
+
+impl fmt::Display for ExitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(message) = self.message.as_deref() {
+            f.write_str(message)
+        } else {
+            write!(f, "exited with status {}", self.code)
+        }
+    }
+}
+
+impl std::error::Error for ExitError {}
 
 #[derive(Parser)]
 #[command(
@@ -43,6 +80,7 @@ enum Command {
     Action(ActionArgs),
     Motion(motion::MotionArgs),
     Manage(manage::ManageArgs),
+    Ctl(ctl::CtlArgs),
     Doctor,
 }
 
@@ -72,6 +110,21 @@ struct SearchArgs {
     target_pane: Option<String>,
     #[arg(long = "print")]
     print: bool,
+    #[arg(long = "json")]
+    json: bool,
+    #[arg(
+        short = 'C',
+        long = "context",
+        value_name = "LINES",
+        default_value_t = 0
+    )]
+    context: usize,
+    #[arg(long = "limit", value_name = "COUNT")]
+    limit: Option<usize>,
+    #[arg(long = "exclude-self")]
+    exclude_self: bool,
+    #[arg(long = "command", value_name = "COMMANDS")]
+    command: Option<String>,
     #[arg(long = "regex", conflicts_with = "literal")]
     regex: bool,
     #[arg(long = "literal")]
@@ -257,6 +310,7 @@ pub fn run() -> Result<()> {
         Command::Action(args) => run_action(args),
         Command::Motion(args) => run_motion(args),
         Command::Manage(args) => manage::run(args),
+        Command::Ctl(args) => ctl::run(args),
         Command::Doctor => run_doctor(),
     }
 }
@@ -271,7 +325,15 @@ fn normalize_args() -> Vec<OsString> {
     let first = args[1].to_string_lossy();
     let known = matches!(
         first.as_ref(),
-        "search" | "capture" | "preview" | "action" | "motion" | "manage" | "doctor" | "help"
+        "search"
+            | "capture"
+            | "preview"
+            | "action"
+            | "motion"
+            | "manage"
+            | "ctl"
+            | "doctor"
+            | "help"
     );
     let root_flag = matches!(first.as_ref(), "-h" | "--help" | "-V" | "--version");
     if !known && !root_flag {
@@ -298,14 +360,30 @@ fn run_search(args: SearchArgs) -> Result<()> {
         return Ok(());
     }
 
+    // Headless structured JSON search: never opens a TUI/popup and never posts display-message.
+    if args.json {
+        return run_search_json(&args, &config, query.as_deref());
+    }
+
     // Non-interactive `--print` with query does not open a TUI or popup.
     if config.default_action == ActionKind::Print && query.is_some() {
-        let index = capture::build_index(&config, args.target_pane.as_deref())?;
+        let exclude = args
+            .exclude_self
+            .then(|| env::var("TMUX_PANE").ok())
+            .flatten()
+            .filter(|v| !v.is_empty());
+        let commands = ctl::parse_commands(args.command.as_deref())?;
+        let index = capture::build_index_filtered(
+            &config,
+            args.target_pane.as_deref(),
+            exclude.as_deref(),
+            (!commands.is_empty()).then_some(commands.as_slice()),
+        )?;
         if index.records.is_empty() {
             tmux::display_message("tmux-nexus: no pane content to search");
             return Ok(());
         }
-        let record_ids = search::filter_record_ids(&index, query.as_deref(), &config)?;
+        let mut record_ids = search::filter_record_ids(&index, query.as_deref(), &config)?;
         if record_ids.is_empty() {
             let msg = query
                 .as_deref()
@@ -313,6 +391,9 @@ fn run_search(args: SearchArgs) -> Result<()> {
                 .unwrap_or_else(|| "tmux-nexus: no matches".to_string());
             tmux::display_message(&msg);
             return Ok(());
+        }
+        if let Some(limit) = args.limit.filter(|&limit| limit > 0) {
+            record_ids.truncate(limit);
         }
         for record_id in record_ids {
             action::execute(&index, record_id, ActionKind::Print, &config)?;
@@ -519,6 +600,104 @@ fn run_interactive_search(
         origin_pane,
         popup_pane,
     )
+}
+
+#[derive(Serialize)]
+struct SearchJsonOutput<'a> {
+    query: Option<&'a str>,
+    scope: &'static str,
+    total_matches: usize,
+    truncated: bool,
+    matches: Vec<SearchJsonMatch<'a>>,
+}
+
+#[derive(Serialize)]
+struct SearchJsonMatch<'a> {
+    pane_id: &'a str,
+    location: &'a str,
+    command: &'a str,
+    window_name: &'a str,
+    line_no: usize,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    before: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    after: Vec<&'a str>,
+}
+
+fn run_search_json(args: &SearchArgs, config: &Config, query: Option<&str>) -> Result<()> {
+    let exclude = args
+        .exclude_self
+        .then(|| env::var("TMUX_PANE").ok())
+        .flatten()
+        .filter(|v| !v.is_empty());
+    let commands = ctl::parse_commands(args.command.as_deref())?;
+    let index = capture::build_index_filtered(
+        config,
+        args.target_pane.as_deref(),
+        exclude.as_deref(),
+        (!commands.is_empty()).then_some(commands.as_slice()),
+    )?;
+    let record_ids = search::filter_record_ids(&index, query, config)?;
+    let total_matches = record_ids.len();
+    let effective_limit = match args.limit {
+        Some(0) => None,
+        Some(limit) => Some(limit),
+        None => Some(100),
+    };
+    let truncated = effective_limit.is_some_and(|limit| total_matches > limit);
+    let selected = match effective_limit {
+        Some(limit) => &record_ids[..record_ids.len().min(limit)],
+        None => &record_ids[..],
+    };
+
+    let mut matches = Vec::with_capacity(selected.len());
+    for &record_id in selected {
+        let Some(record) = index.record(record_id) else {
+            continue;
+        };
+        let Some(pane) = index.pane_for(record) else {
+            continue;
+        };
+        let Some(text) = index.text_for(record) else {
+            continue;
+        };
+        let before = if args.context > 0 {
+            let start = record.line_index.saturating_sub(args.context);
+            pane.lines[start..record.line_index]
+                .iter()
+                .map(String::as_str)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let after = if args.context > 0 {
+            let start = (record.line_index + 1).min(pane.lines.len());
+            let end = start.saturating_add(args.context).min(pane.lines.len());
+            pane.lines[start..end].iter().map(String::as_str).collect()
+        } else {
+            Vec::new()
+        };
+        matches.push(SearchJsonMatch {
+            pane_id: &pane.pane_id,
+            location: pane.location(),
+            command: &pane.command,
+            window_name: &pane.window_name,
+            line_no: pane.history_start_line + record.raw_line_no(),
+            text,
+            before,
+            after,
+        });
+    }
+
+    let output = SearchJsonOutput {
+        query,
+        scope: config.scope.as_str(),
+        total_matches,
+        truncated,
+        matches,
+    };
+    ctl::write_json(&output)
 }
 
 fn build_search_item(index: &SearchIndex, record_id: usize) -> Option<PickerItem> {

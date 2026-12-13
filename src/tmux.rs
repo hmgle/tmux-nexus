@@ -9,6 +9,16 @@ use anyhow::{Context, Result};
 
 use crate::util::version_at_least;
 
+pub fn escape_tmux_arg(arg: &str) -> String {
+    // tmux treats a trailing unescaped ';' on a CLI argument as a command
+    // separator and strips one '\' before a trailing ';'.
+    if let Some(prefix) = arg.strip_suffix(';') {
+        format!("{prefix}\\;")
+    } else {
+        arg.into()
+    }
+}
+
 pub fn have(program: &str) -> bool {
     which::which(program).is_ok()
 }
@@ -226,6 +236,16 @@ impl TmuxClient {
         S: AsRef<OsStr>,
     {
         let _ = self.output(args);
+    }
+
+    pub fn spawn_wait_for(&self, channel: &str) -> Result<Child> {
+        self.command()
+            .args(["wait-for", "--", &escape_tmux_arg(channel)])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to spawn tmux wait-for {channel}"))
     }
 }
 

@@ -108,8 +108,34 @@ binding calls the same launcher internally.
 ./tnx manage                # full tmux workspace manager
 ./tnx manage pane switch    # direct pane switcher
 ./tnx manage clipboard      # CopyQ/tmux buffer history
+./tnx search --json -C 2 error          # headless structured search with context
+./tnx ctl panes --procs --tail 5 --json # inspect panes, OSC 7 paths, processes, tags
+./tnx ctl read %42 --tail 80 --json     # bounded/incremental pane capture
+./tnx ctl send %42 --submit --json      # safe bracketed-paste delivery with guards
+./tnx ctl wait %42 --until DONE --json  # wait for output, hook signal, idle, or exit
 ./tnx doctor                # dependency/config diagnostics
 ```
+
+### Headless control (`tnx ctl` & `tnx search --json`)
+
+For scripts and AI agents working inside tmux panes, `tnx` provides non-interactive,
+structured commands that never open a popup or post tmux status messages:
+
+| Command | Purpose |
+| --- | --- |
+| `tnx search --json [-C N] [--limit N] [--exclude-self] [--command CMD] [QUERY]` | Parallel cross-pane literal/regex search returning JSON hits with surrounding context lines |
+| `tnx ctl panes [--scope all\|session\|window\|pane] [--command CMD] [--cwd SUBSTR] [--role ROLE] [--exclude-self] [--procs] [--tail N] [--json]` | List panes with local cwd, OSC 7 remote host/path, safety flags, `@tnx_role`/`@tnx_note` tags, `@tnj_*` hook state, optional process subtrees, and tail lines |
+| `tnx ctl read <pane_id> [--tail N\|--visible\|--lines A..B\|--since CURSOR\|--after PAT] [--max-bytes N] [--json]` | Bounded or cursor-based incremental logical-line capture with `cursor` and `screen_hash` |
+| `tnx ctl buffers <list\|get\|set\|delete>` | Inspect or exchange data through tmux paste buffers |
+| `tnx ctl send <pane_id> [--text STR\|--file PATH\|--enter-only] [--submit] [--expect-cmd CMD] [--match-procs] [--expect-bracket-paste] [--dry-run] [--json]` | Guarded UTF-8 delivery via temporary named buffer + bracketed paste; rejects self-send, copy mode, dead/floating panes, `synchronize-panes`, and control characters by default |
+| `tnx ctl wait <pane_id> [--until PAT\|--until-regex RE] [--hook] [--idle SEC] [--require-no-children] [--exit] [--since CURSOR] [--timeout SEC] [--json]` | Wait for output, `tmux-notify-jump` pane hook signals (`@tnj_seq` + `tmux wait-for`), screen stability, or pane exit. Exits `0` when satisfied, `1` on timeout (with diagnostic JSON), `2` on error |
+| `tnx ctl spawn [--cwd DIR] [--window] [--horizontal\|--vertical] [--role ROLE] [--note NOTE] [--json] [-- CMD...]` | Spawn a detached pane/window without stealing focus, safely escaping `#` in directory paths |
+| `tnx ctl tag <pane_id> [--role ROLE\|--clear-role] [--note NOTE\|--clear-note] [--json]` | Set or clear semantic `@tnx_role` / `@tnx_note` pane tags |
+
+For agent input, use `--expect-cmd codex --match-procs --expect-bracket-paste`.
+Only foreground jobs qualify, including common interpreter wrappers.
+The paste check refuses delivery when tmux cannot report `bracket_paste_flag`
+(as on tmux 3.4 and 3.5a). A dry run checks the same conditions.
 
 Inside the native picker:
 
@@ -468,6 +494,7 @@ env -u TMUX -u TMUX_PANE bash tests/tmux-integration.sh
 uv run --no-project python tests/motion-integration.py
 env -u TMUX -u TMUX_PANE bash tests/manage-integration.sh
 uv run --no-project python tests/manage-popup-integration.py
+uv run --no-project python tests/ctl-integration.py
 ```
 
 The tmux integration tests require only `tmux` (no `fzf` dependency; tests even

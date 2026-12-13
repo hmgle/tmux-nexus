@@ -33,18 +33,30 @@ struct CapturedPane {
     grid_line_indices: Vec<Option<usize>>,
 }
 
-pub fn build_index(config: &Config, target_pane: Option<&str>) -> Result<SearchIndex> {
-    build_index_excluding(config, target_pane, None)
-}
-
 pub fn build_index_excluding(
     config: &Config,
     target_pane: Option<&str>,
     exclude_pane: Option<&str>,
 ) -> Result<SearchIndex> {
+    build_index_filtered(config, target_pane, exclude_pane, None)
+}
+
+pub fn build_index_filtered(
+    config: &Config,
+    target_pane: Option<&str>,
+    exclude_pane: Option<&str>,
+    command_filter: Option<&[String]>,
+) -> Result<SearchIndex> {
     let mut panes = list_panes(config.scope, target_pane)?;
     if let Some(excluded) = exclude_pane {
         panes.retain(|pane| pane.pane_id != excluded);
+    }
+    if let Some(commands) = command_filter.filter(|list| !list.is_empty()) {
+        panes.retain(|pane| {
+            commands
+                .iter()
+                .any(|pattern| pane.command.eq_ignore_ascii_case(pattern))
+        });
     }
     let captured: Vec<CapturedPane> = panes
         .par_iter()
@@ -233,6 +245,74 @@ fn parse_flagged_capture(output: &str) -> Option<Vec<CapturedLine>> {
         lines.push(line);
     }
     Some(lines)
+}
+
+pub fn capture_pane_logical_lines(
+    client: &tmux::TmuxClient,
+    pane_id: &str,
+    include_history: bool,
+    history_lines: Option<usize>,
+    join_wraps: bool,
+    preserve_ansi: bool,
+) -> Result<Vec<String>> {
+    if join_wraps && !preserve_ansi && tmux::capture_flags_supported() {
+        if let Ok(output) = capture_pane_raw(
+            client,
+            pane_id,
+            include_history,
+            history_lines,
+            false,
+            true,
+            false,
+        ) {
+            if let Some(lines) = parse_flagged_capture(&output) {
+                return Ok(lines.into_iter().map(|line| line.text).collect());
+            }
+        }
+    }
+
+    let output = capture_pane_raw(
+        client,
+        pane_id,
+        include_history,
+        history_lines,
+        join_wraps,
+        false,
+        preserve_ansi,
+    )?;
+    Ok(output
+        .lines()
+        .map(|line| line.trim_end_matches('\r').to_string())
+        .collect())
+}
+
+fn capture_pane_raw(
+    client: &tmux::TmuxClient,
+    pane_id: &str,
+    include_history: bool,
+    history_lines: Option<usize>,
+    join_wraps: bool,
+    include_flags: bool,
+    preserve_ansi: bool,
+) -> Result<String> {
+    let mut args = vec!["capture-pane".to_string(), "-p".to_string()];
+    if preserve_ansi {
+        args.push("-e".to_string());
+    }
+    if join_wraps {
+        args.push("-J".to_string());
+    }
+    if include_flags {
+        args.extend(["-F".to_string(), "-N".to_string(), "-T".to_string()]);
+    }
+    if include_history {
+        let start = history_lines
+            .map(|lines| format!("-{lines}"))
+            .unwrap_or_else(|| "-".to_string());
+        args.extend(["-S".to_string(), start, "-E".to_string(), "-".to_string()]);
+    }
+    args.extend(["-t".to_string(), pane_id.to_string()]);
+    client.stdout(args)
 }
 
 fn capture_pane_output(
