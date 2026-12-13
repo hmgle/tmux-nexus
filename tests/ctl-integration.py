@@ -255,12 +255,16 @@ def run_tests() -> None:
             assert len(read_cap["text"].encode("utf-8")) <= 16
 
             # 6. `tnx ctl buffers` round-trip.
-            env.tnx("ctl", "buffers", "set", "tnx-test-buf", "--text", "hello-buffer")
+            env.tnx("ctl", "buffers", "set", "tnx-test-buf;", "--text", "hello-buffer")
             buf_list = json.loads(env.tnx("ctl", "buffers", "list", "--json").stdout)
-            assert any(b["name"] == "tnx-test-buf" for b in buf_list["buffers"])
-            buf_got = json.loads(env.tnx("ctl", "buffers", "get", "tnx-test-buf", "--json").stdout)
+            assert any(b["name"] == "tnx-test-buf;" for b in buf_list["buffers"])
+            empty_set = env.tnx(
+                "ctl", "buffers", "set", "tnx-test-buf;", "--text", "", check=False,
+            )
+            assert empty_set.returncode != 0 and "empty" in empty_set.stderr
+            buf_got = json.loads(env.tnx("ctl", "buffers", "get", "tnx-test-buf;", "--json").stdout)
             assert buf_got["content"] == "hello-buffer"
-            env.tnx("ctl", "buffers", "delete", "tnx-test-buf")
+            env.tnx("ctl", "buffers", "delete", "tnx-test-buf;")
 
             # 7. `tnx ctl send` safety guards & delivery.
             # 7a. Refuse self-send.

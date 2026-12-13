@@ -28,7 +28,7 @@ pub enum BuffersCommand {
         #[arg(long = "json")]
         json: bool,
     },
-    /// Write UTF-8 text from --text or stdin into a named buffer
+    /// Write nonempty UTF-8 text from --text or stdin into a named buffer
     Set {
         #[arg(value_name = "NAME")]
         name: String,
@@ -124,7 +124,7 @@ fn get_buffer(client: &tmux::TmuxClient, name: Option<&str>, json: bool) -> Resu
         }
     };
     let content = client
-        .stdout(["show-buffer", "-b", resolved_name.as_str()])
+        .stdout(["show-buffer", "-b", &tmux::escape_tmux_arg(&resolved_name)])
         .with_context(|| format!("failed to read buffer '{resolved_name}'"))?;
     if json {
         return write_json(&BufferContentOutput {
@@ -156,8 +156,15 @@ fn set_buffer(
             buf
         }
     };
+    // tmux silently ignores an empty load-buffer and retains any old value.
+    if payload.is_empty() {
+        bail!("buffer content must not be empty (use buffers delete to remove a buffer)");
+    }
     client
-        .run_with_input(["load-buffer", "-b", name, "-"], payload.as_bytes())
+        .run_with_input(
+            ["load-buffer", "-b", &tmux::escape_tmux_arg(name), "-"],
+            payload.as_bytes(),
+        )
         .with_context(|| format!("failed to set buffer '{name}'"))?;
     if json {
         return write_json(&BufferContentOutput {
@@ -171,6 +178,6 @@ fn set_buffer(
 
 fn delete_buffer(client: &tmux::TmuxClient, name: &str) -> Result<()> {
     client
-        .run(["delete-buffer", "-b", name])
+        .run(["delete-buffer", "-b", &tmux::escape_tmux_arg(name)])
         .with_context(|| format!("failed to delete buffer '{name}'"))
 }
