@@ -372,7 +372,7 @@ fn run_search(args: SearchArgs) -> Result<()> {
             .then(|| env::var("TMUX_PANE").ok())
             .flatten()
             .filter(|v| !v.is_empty());
-        let commands = ctl::parse_csv(args.command.as_deref());
+        let commands = ctl::parse_commands(args.command.as_deref())?;
         let index = capture::build_index_filtered(
             &config,
             args.target_pane.as_deref(),
@@ -631,7 +631,7 @@ fn run_search_json(args: &SearchArgs, config: &Config, query: Option<&str>) -> R
         .then(|| env::var("TMUX_PANE").ok())
         .flatten()
         .filter(|v| !v.is_empty());
-    let commands = ctl::parse_csv(args.command.as_deref());
+    let commands = ctl::parse_commands(args.command.as_deref())?;
     let index = capture::build_index_filtered(
         config,
         args.target_pane.as_deref(),

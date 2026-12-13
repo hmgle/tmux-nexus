@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::tmux;
 
 use super::{
-    non_empty, parse_csv,
+    non_empty, parse_commands,
     procs::{matches_command, ProcessTable},
     read::capture_trimmed_lines,
     validate_pane_id, write_json,
@@ -132,10 +132,7 @@ pub fn run(client: &tmux::TmuxClient, args: SendArgs) -> Result<()> {
     validate_pane_id(&args.pane)?;
     check_not_self(&args.pane, args.allow_self)?;
 
-    let expected_cmds = parse_csv(args.expect_cmd.as_deref());
-    if args.expect_cmd.is_some() && expected_cmds.is_empty() {
-        bail!("--expect-cmd requires a nonempty command name");
-    }
+    let expected_cmds = parse_commands(args.expect_cmd.as_deref())?;
     let payload = if args.enter_only {
         None
     } else {

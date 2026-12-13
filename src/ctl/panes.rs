@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::{capture, tmux, util};
 
 use super::{
-    non_empty, parse_csv,
+    non_empty, parse_commands,
     procs::{matches_command, ProcessInfo, ProcessTable},
     validate_pane_id, write_json, CtlScope, HookState,
 };
@@ -127,7 +127,7 @@ pub fn run(client: &tmux::TmuxClient, args: PanesArgs) -> Result<()> {
     if let Some(target) = args.target.as_deref() {
         panes.retain(|pane| pane.pane_id == target);
     }
-    let commands = parse_csv(args.command.as_deref());
+    let commands = parse_commands(args.command.as_deref())?;
     if !commands.is_empty() {
         panes.retain(|pane| {
             let empty = Vec::new();

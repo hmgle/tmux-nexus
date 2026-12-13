@@ -161,13 +161,18 @@ pub(crate) fn non_empty(value: &str) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-pub(crate) fn parse_csv(raw: Option<&str>) -> Vec<String> {
-    raw.unwrap_or_default()
+pub(crate) fn parse_commands(raw: Option<&str>) -> Result<Vec<String>> {
+    let commands: Vec<_> = raw
+        .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|item| !item.is_empty())
         .map(ToOwned::to_owned)
-        .collect()
+        .collect();
+    if raw.is_some() && commands.is_empty() {
+        bail!("command filter requires a nonempty command name");
+    }
+    Ok(commands)
 }
 
 pub(crate) fn write_json<T: Serialize>(value: &T) -> Result<()> {
@@ -181,7 +186,7 @@ pub(crate) fn write_json<T: Serialize>(value: &T) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_csv, validate_pane_id, HookState};
+    use super::{parse_commands, validate_pane_id, HookState};
 
     #[test]
     fn validates_stable_pane_ids() {
@@ -194,7 +199,12 @@ mod tests {
 
     #[test]
     fn parses_csv_and_hook_state() {
-        assert_eq!(parse_csv(Some(" codex , agy , ")), vec!["codex", "agy"]);
+        assert_eq!(
+            parse_commands(Some(" codex , agy , ")).unwrap(),
+            vec!["codex", "agy"]
+        );
+        assert!(parse_commands(Some(" , ")).is_err());
+        assert!(parse_commands(None).unwrap().is_empty());
         assert!(HookState::from_fields("", "", "", "", "", "").is_none());
         let state = HookState::from_fields("5", "1700000", "agy", "complete", "Stop", "ok")
             .expect("hook state");

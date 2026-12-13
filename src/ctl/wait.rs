@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::{cli::ExitError, tmux, util};
 
 use super::{
-    parse_csv,
+    parse_commands,
     procs::{matches_command, ProcessInfo, ProcessTable},
     read::capture_trimmed_lines,
     validate_pane_id, write_json, HookState,
@@ -182,7 +182,7 @@ fn wait(client: &tmux::TmuxClient, args: &WaitArgs) -> Result<WaitJsonOutput> {
         .map(Regex::new)
         .transpose()
         .context("invalid --until-regex")?;
-    let expected_cmds = parse_csv(args.expect_cmd.as_deref());
+    let expected_cmds = parse_commands(args.expect_cmd.as_deref())?;
     let mut baseline = args.since_hook_seq;
     let mut observed_pane = false;
     let query = |observed: bool| {
