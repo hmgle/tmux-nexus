@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-13
+
+### Added
+- Headless structured search (`tnx search --json`) with surrounding context
+  lines (`-C`/`--context`), match caps (`--limit`), caller exclusion
+  (`--exclude-self`), and command filtering (`--command`), never opening a
+  popup or posting tmux status messages.
+- Non-interactive control subcommands (`tnx ctl`) for scripts and AI agents
+  working inside tmux panes:
+  - `tnx ctl panes`: single-IPC pane inventory with local cwd, OSC 7 remote
+    host/path, safety flags, `@tnx_role`/`@tnx_note` tags, `@tnj_*` hook state,
+    optional `--procs` process trees (matching foreground interpreter wrappers
+    such as Node/MainThread and versioned Python), and parallel `--tail` lines.
+  - `tnx ctl read`: bounded or cursor-based incremental logical-line capture
+    (`--tail`, `--visible`, `--lines`, `--since`, `--overlap`, `--after`,
+    `--after-regex`, `--max-bytes`) returning `cursor`, `history_truncated`,
+    and `screen_hash`.
+  - `tnx ctl buffers`: `list`, `get`, `set` (rejecting empty writes), and
+    `delete` with literal buffer name handling.
+  - `tnx ctl send`: guarded UTF-8 delivery via temporary named buffer and
+    bracketed paste (`--submit`, `--enter-only`, `--expect-cmd`,
+    `--match-procs`, `--expect-bracket-paste`, `--dry-run`), refusing
+    self-send, copy mode, dead/floating/modal panes, `synchronize-panes`, and
+    disallowed control characters by default.
+  - `tnx ctl wait`: wait for literal/regex output (`--until`/`--until-regex`),
+    `tmux-notify-jump` pane hook signals (`--hook` via `@tnj_seq` and
+    `tmux wait-for`, with a grace window for Codex `PermissionRequest`), screen
+    stability (`--idle`, `--require-no-children`), or pane exit (`--exit`),
+    exiting `0` when satisfied, `1` on timeout with diagnostic JSON, and `2` on
+    error.
+  - `tnx ctl spawn` and `tnx ctl tag`: detached pane/window creation without
+    stealing focus, safe `#`/`;` handling, `default-shell`-independent single
+    program execution, and lossless semantic `@tnx_role`/`@tnx_note` tags.
+
+### Validation
+- Added unit tests across `src/ctl/` and `src/util.rs`, plus isolated tmux
+  integration tests in `tests/ctl-integration.py` (wired into GitHub CI)
+  verifying `tnx search --json` and all `tnx ctl` subcommands across tmux
+  versions with zero `fzf` dependency.
+
 ## [0.10.2] - 2026-12-10
 
 ### Fixed
