@@ -101,6 +101,9 @@ def run_tests() -> None:
         tmpdir = Path(raw_tmp)
         env = IsolatedTmux(tmpdir)
         try:
+            dash_program = env.stub_dir / "-dashprog"
+            dash_program.write_text("#!/bin/sh\necho dash-works\nexec cat\n")
+            dash_program.chmod(0o755)
             # Start isolated tmux server with one initial pane.
             env.tmux("-f", "/dev/null", "new-session", "-d", "-s", "work", "-n", "main", "sh")
             origin_pane = env.tmux("display-message", "-p", "-t", "work:main", "#{pane_id}").stdout.strip()
@@ -152,6 +155,17 @@ def run_tests() -> None:
             )
             assert env.tmux("display-message", "-p", "#{pane_id}").stdout.strip() == origin_pane
             env.tmux("kill-pane", "-t", window["pane_id"])
+
+            for invalid in (("--window", "--size", "30%"), ("--name", "lost")):
+                assert env.tnx("ctl", "spawn", *invalid, check=False).returncode == 2
+            dash_pane = env.tnx(
+                "ctl", "spawn", "--window", "--", "-dashprog", pane=origin_pane,
+            ).stdout.strip()
+            wait_until(
+                lambda: "dash-works" in env.tmux("capture-pane", "-pt", dash_pane).stdout.splitlines(),
+                "single executable starting with dash",
+            )
+            env.tmux("kill-pane", "-t", dash_pane)
 
             # Versioned Python with a flag before its script is a foreground wrapper.
             wrapper = tmpdir / "codex"

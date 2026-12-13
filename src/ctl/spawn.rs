@@ -20,22 +20,22 @@ pub struct SpawnArgs {
     #[arg(long = "window")]
     pub window: bool,
     /// Optional window name when --window is set
-    #[arg(long = "name", value_name = "NAME")]
+    #[arg(long = "name", value_name = "NAME", requires = "window")]
     pub name: Option<String>,
     /// Split horizontally (left/right, tmux split-window -h)
-    #[arg(long = "horizontal", conflicts_with = "vertical")]
+    #[arg(long = "horizontal", conflicts_with_all = ["vertical", "window"])]
     pub horizontal: bool,
     /// Split vertically (top/bottom, tmux split-window -v)
-    #[arg(long = "vertical")]
+    #[arg(long = "vertical", conflicts_with = "window")]
     pub vertical: bool,
     /// Pane size passed to tmux split-window -l (e.g. 50% or 40)
-    #[arg(long = "size", value_name = "SIZE")]
+    #[arg(long = "size", value_name = "SIZE", conflicts_with = "window")]
     pub size: Option<String>,
     /// Focus the newly created pane/window (default: keep caller focus via -d)
     #[arg(long = "focus")]
     pub focus: bool,
     /// Allow splitting even when synchronize-panes is enabled
-    #[arg(long = "allow-sync")]
+    #[arg(long = "allow-sync", conflicts_with = "window")]
     pub allow_sync: bool,
     /// Optional semantic @tnx_role tag to attach to the spawned pane
     #[arg(long = "role", value_name = "ROLE")]
@@ -155,15 +155,25 @@ pub fn run_spawn(client: &tmux::TmuxClient, args: SpawnArgs) -> Result<()> {
 
     tmux_args.push("--".into());
     if let [program] = args.command.as_slice() {
-        // tmux interprets a single argument as a shell command.
-        tmux_args.push(format!("exec {}", shell_words::quote(program)).into());
-    } else {
-        tmux_args.extend(
-            args.command
-                .iter()
-                .map(|arg| OsString::from(escape_tmux_arg(arg))),
-        );
+        // Force tmux's argv mode even for one program. Passing a single
+        // shell string would depend on the user's default-shell syntax.
+        // env treats any operand containing '=' as an assignment.
+        if !program.contains('=') {
+            tmux_args.extend(["/usr/bin/env".into(), "--".into()]);
+        } else {
+            tmux_args.extend([
+                "/bin/sh".into(),
+                "-c".into(),
+                r#"exec "$1""#.into(),
+                "sh".into(),
+            ]);
+        }
     }
+    tmux_args.extend(
+        args.command
+            .iter()
+            .map(|arg| OsString::from(escape_tmux_arg(arg))),
+    );
 
     let raw = client
         .stdout(tmux_args)
