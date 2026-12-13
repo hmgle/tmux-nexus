@@ -268,10 +268,11 @@ pub fn run_tag(client: &tmux::TmuxClient, args: TagArgs) -> Result<()> {
         "-p",
         "-t",
         args.pane.as_str(),
-        "#{@tnx_role}\x1f#{@tnx_note}",
+        &super::metadata_format(&["@tnx_role", "@tnx_note"]),
     ])?;
     let line = raw.trim_end_matches(['\r', '\n']);
-    let mut parts = line.split('\x1f');
+    let fields = super::decode_metadata(line);
+    let mut parts = fields.iter().map(String::as_str);
     let role = non_empty(parts.next().unwrap_or_default()).map(ToOwned::to_owned);
     let note = non_empty(parts.next().unwrap_or_default()).map(ToOwned::to_owned);
 

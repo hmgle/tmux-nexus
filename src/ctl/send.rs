@@ -80,7 +80,7 @@ struct ReceiverState {
     in_mode: bool,
     input_off: bool,
     sync_panes: bool,
-    bracket_paste: bool,
+    bracket_paste: Option<bool>,
     floating: bool,
     modal: bool,
     history_size: usize,
@@ -313,7 +313,7 @@ fn query_receiver_state(client: &tmux::TmuxClient, target: &str) -> Result<Recei
         in_mode: parts.next() == Some("1"),
         input_off: parts.next() == Some("1"),
         sync_panes: parts.next() == Some("1"),
-        bracket_paste: parts.next() == Some("1"),
+        bracket_paste: parts.next().filter(|s| !s.is_empty()).map(|s| s == "1"),
         floating: parts.next() == Some("1"),
         modal: parts.next() == Some("1"),
         history_size: parts.next().unwrap_or_default().parse().unwrap_or_default(),
@@ -357,7 +357,10 @@ fn check_receiver(
             );
         }
     }
-    if expect_bracket_paste && !state.bracket_paste {
+    if expect_bracket_paste && state.bracket_paste.is_none() {
+        bail!("refusing to send to pane {target}: tmux does not report bracket_paste_flag");
+    }
+    if expect_bracket_paste && state.bracket_paste == Some(false) {
         bail!(
             "refusing to send to pane {target}: bracketed paste is off (command={})",
             state.command

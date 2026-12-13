@@ -18,8 +18,6 @@ use super::{
     validate_pane_id, write_json, HookState,
 };
 
-const FIELD_SEP: char = '\x1f';
-
 #[derive(Clone, Debug, Args)]
 pub struct WaitArgs {
     /// Target pane ID (e.g. %42)
@@ -378,21 +376,22 @@ fn query_live_pane_state(
     pane_id: &str,
 ) -> Result<Option<LivePaneState>> {
     let fields = [
-        "#{pane_id}",
-        "#{pane_pid}",
-        "#{pane_current_command}",
-        "#{pane_dead}",
-        "#{@tnj_seq}",
-        "#{@tnj_ts}",
-        "#{@tnj_agent}",
-        "#{@tnj_kind}",
-        "#{@tnj_event}",
-        "#{@tnj_summary}",
+        "pane_id",
+        "pane_pid",
+        "pane_current_command",
+        "pane_dead",
+        "@tnj_seq",
+        "@tnj_ts",
+        "@tnj_agent",
+        "@tnj_kind",
+        "@tnj_event",
+        "@tnj_summary",
     ];
-    let fmt = fields.join(&FIELD_SEP.to_string());
+    let fmt = super::metadata_format(&fields);
     let raw = client.stdout(["display-message", "-p", "-t", pane_id, fmt.as_str()])?;
     let line = raw.trim_end_matches(['\r', '\n']);
-    let mut parts = line.split(FIELD_SEP);
+    let fields = super::decode_metadata(line);
+    let mut parts = fields.iter().map(String::as_str);
     if parts.next() != Some(pane_id) {
         return Ok(None);
     }

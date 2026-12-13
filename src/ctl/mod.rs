@@ -109,6 +109,43 @@ pub fn run(args: CtlArgs) -> Result<()> {
     }
 }
 
+// Older tmux clients render a literal unit separator as the four bytes
+// "\037". Use portable TSV and escape tabs and newlines before tmux writes
+// each field. Escape the escape prefix first so decoding is unambiguous.
+fn metadata_format(fields: &[&str]) -> String {
+    fields
+        .iter()
+        .map(|field| match *field {
+            "session_name"
+            | "window_name"
+            | "pane_current_command"
+            | "pane_current_path"
+            | "pane_path"
+            | "pane_title"
+            | "host"
+            | "@tnx_role"
+            | "@tnx_note"
+            | "@tnj_agent"
+            | "@tnj_kind"
+            | "@tnj_event"
+            | "@tnj_summary" => format!("#{{s|~|~7E|;s|\t|~09|;s|\n|~0A|:{field}}}"),
+            _ => format!("#{{{field}}}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\t")
+}
+
+fn decode_metadata(row: &str) -> Vec<String> {
+    row.split('\t')
+        .map(|field| {
+            field
+                .replace("~09", "\t")
+                .replace("~0A", "\n")
+                .replace("~7E", "~")
+        })
+        .collect()
+}
+
 pub(crate) fn validate_pane_id(value: &str) -> Result<&str> {
     let valid = value
         .strip_prefix('%')

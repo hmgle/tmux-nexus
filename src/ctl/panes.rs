@@ -13,8 +13,6 @@ use super::{
     validate_pane_id, write_json, CtlScope, HookState,
 };
 
-const FIELD_SEP: char = '\x1f';
-
 #[derive(Clone, Debug, Args)]
 pub struct PanesArgs {
     /// Scope of panes to list
@@ -216,40 +214,40 @@ pub fn run(client: &tmux::TmuxClient, args: PanesArgs) -> Result<()> {
 
 pub(crate) fn pane_format_string() -> String {
     let fields = [
-        "#{session_id}",
-        "#{session_name}",
-        "#{window_id}",
-        "#{window_index}",
-        "#{window_name}",
-        "#{pane_id}",
-        "#{pane_index}",
-        "#{pane_pid}",
-        "#{pane_current_command}",
-        "#{pane_current_path}",
-        "#{pane_path}",
-        "#{host}",
-        "#{pane_title}",
-        "#{pane_width}",
-        "#{pane_height}",
-        "#{history_size}",
-        "#{pane_active}",
-        "#{pane_dead}",
-        "#{pane_in_mode}",
-        "#{pane_input_off}",
-        "#{synchronize-panes}",
-        "#{bracket_paste_flag}",
-        "#{pane_floating_flag}",
-        "#{pane_modal_flag}",
-        "#{@tnx_role}",
-        "#{@tnx_note}",
-        "#{@tnj_seq}",
-        "#{@tnj_ts}",
-        "#{@tnj_agent}",
-        "#{@tnj_kind}",
-        "#{@tnj_event}",
-        "#{@tnj_summary}",
+        "session_id",
+        "session_name",
+        "window_id",
+        "window_index",
+        "window_name",
+        "pane_id",
+        "pane_index",
+        "pane_pid",
+        "pane_current_command",
+        "pane_current_path",
+        "pane_path",
+        "host",
+        "pane_title",
+        "pane_width",
+        "pane_height",
+        "history_size",
+        "pane_active",
+        "pane_dead",
+        "pane_in_mode",
+        "pane_input_off",
+        "synchronize-panes",
+        "bracket_paste_flag",
+        "pane_floating_flag",
+        "pane_modal_flag",
+        "@tnx_role",
+        "@tnx_note",
+        "@tnj_seq",
+        "@tnj_ts",
+        "@tnj_agent",
+        "@tnj_kind",
+        "@tnj_event",
+        "@tnj_summary",
     ];
-    fields.join(&FIELD_SEP.to_string())
+    super::metadata_format(&fields)
 }
 
 fn list_panes(
@@ -301,7 +299,8 @@ pub(crate) fn parse_pane_rows(output: &str, self_pane: Option<&str>) -> Vec<Pane
 }
 
 pub(crate) fn parse_pane_row(line: &str, self_pane: Option<&str>) -> Option<PaneRecord> {
-    let mut parts = line.split(FIELD_SEP);
+    let fields = super::decode_metadata(line);
+    let mut parts = fields.iter().map(String::as_str);
     let session_id = parts.next()?.to_string();
     let session = parts.next()?.to_string();
     let window_id = parts.next()?.to_string();
@@ -383,7 +382,7 @@ pub(crate) fn parse_pane_row(line: &str, self_pane: Option<&str>) -> Option<Pane
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_pane_row, FIELD_SEP};
+    use super::parse_pane_row;
 
     #[test]
     fn parses_pane_row_with_osc7_tags_and_hook_state() {
@@ -400,7 +399,7 @@ mod tests {
             "/home/local",
             "file://remote-box/srv/my%20repo",
             "local-host",
-            "title\twith\ttab",
+            "title~09with~09tab",
             "120",
             "40",
             "500",
@@ -421,7 +420,7 @@ mod tests {
             "Stop",
             "All checks passed",
         ];
-        let row = fields.join(&FIELD_SEP.to_string());
+        let row = fields.join("\t");
         let parsed = parse_pane_row(&row, Some("%42")).expect("parsed pane");
         assert_eq!(parsed.pane_id, "%42");
         assert_eq!(parsed.location, "work:1.0");

@@ -102,7 +102,7 @@ def run_tests() -> None:
         env = IsolatedTmux(tmpdir)
         try:
             # Start isolated tmux server with one initial pane.
-            env.tmux("new-session", "-d", "-s", "work", "-n", "main", "sh")
+            env.tmux("-f", "/dev/null", "new-session", "-d", "-s", "work", "-n", "main", "sh")
             origin_pane = env.tmux("display-message", "-p", "-t", "work:main", "#{pane_id}").stdout.strip()
             assert origin_pane.startswith("%"), origin_pane
 
@@ -157,7 +157,7 @@ def run_tests() -> None:
                 "Enter",
             )
             wait_until(
-                lambda: "line-gamma" in env.tmux("capture-pane", "-p", "-t", worker_pane).stdout,
+                lambda: "line-gamma" in env.tmux("capture-pane", "-p", "-t", worker_pane).stdout.splitlines(),
                 "worker pane output",
             )
 
@@ -199,11 +199,11 @@ def run_tests() -> None:
             # 3. `tnx ctl tag` updates and clears role/note.
             tag_data = json.loads(
                 env.tnx(
-                    "ctl", "tag", worker_pane, "--clear-role", "--note", "renamed;", "--json"
+                    "ctl", "tag", worker_pane, "--clear-role", "--note", "renamed;\n~0A\tend;", "--json"
                 ).stdout
             )
             assert "role" not in tag_data
-            assert tag_data["note"] == "renamed;"
+            assert tag_data["note"] == "renamed;\n~0A\tend;"
 
             # 4. `tnx search --json --context 1 --exclude-self`
             search_data = json.loads(
@@ -238,7 +238,7 @@ def run_tests() -> None:
             assert cursor1 > 0
             env.tmux("send-keys", "-t", worker_pane, "printf 'delta-row-1\\ndelta-row-2\\n'", "Enter")
             wait_until(
-                lambda: "delta-row-2" in env.tmux("capture-pane", "-p", "-t", worker_pane).stdout,
+                lambda: "delta-row-2" in env.tmux("capture-pane", "-p", "-t", worker_pane).stdout.splitlines(),
                 "delta output",
             )
             read_delta = json.loads(
@@ -326,44 +326,51 @@ def run_tests() -> None:
                 check=False,
             )
             assert bad_bp.returncode != 0
-            assert "bracketed paste is off" in bad_bp.stderr
+            bp_flag = env.tmux(
+                "display-message", "-p", "-t", worker_pane, "#{bracket_paste_flag}"
+            ).stdout.strip()
+            if not bp_flag:
+                # Older servers cannot report mode 2004. Explicit guards must refuse delivery.
+                assert "does not report bracket_paste_flag" in bad_bp.stderr
+            else:
+                assert "bracketed paste is off" in bad_bp.stderr
 
-            # 7f. Enable bracketed paste in worker pane and test dry-run + real submit.
-            env.tmux("send-keys", "-t", worker_pane, "printf '\\033[?2004h'", "Enter")
-            wait_until(
-                lambda: env.tmux(
-                    "display-message", "-p", "-t", worker_pane, "#{bracket_paste_flag}"
-                ).stdout.strip()
-                == "1",
-                "bracketed paste enabled",
-            )
-            dry = json.loads(
-                env.tnx(
-                    "ctl",
-                    "send",
-                    worker_pane,
-                    "--expect-cmd",
-                    "sh",
-                    "--expect-bracket-paste",
-                    "--submit",
-                    "--dry-run",
-                    "--json",
-                    input_text="echo should-not-run\n",
-                    pane=origin_pane,
-                ).stdout
-            )
-            assert dry["dry_run"] is True
-            assert dry["before_hook_seq"] == 3
+                # 7f. Enable bracketed paste in worker pane and test dry-run + real submit.
+                env.tmux("send-keys", "-t", worker_pane, "printf '\\033[?2004h'", "Enter")
+                wait_until(
+                    lambda: env.tmux(
+                        "display-message", "-p", "-t", worker_pane, "#{bracket_paste_flag}"
+                    ).stdout.strip()
+                    == "1",
+                    "bracketed paste enabled",
+                )
+                dry = json.loads(
+                    env.tnx(
+                        "ctl",
+                        "send",
+                        worker_pane,
+                        "--expect-cmd",
+                        "sh",
+                        "--expect-bracket-paste",
+                        "--submit",
+                        "--dry-run",
+                        "--json",
+                        input_text="echo should-not-run\n",
+                        pane=origin_pane,
+                    ).stdout
+                )
+                assert dry["dry_run"] is True
+                assert dry["before_hook_seq"] == 3
 
-            # Disable bracketed paste so plain `sh` executes the pasted command cleanly.
-            env.tmux("send-keys", "-t", worker_pane, "printf '\\033[?2004l'", "Enter")
-            wait_until(
-                lambda: env.tmux(
-                    "display-message", "-p", "-t", worker_pane, "#{bracket_paste_flag}"
-                ).stdout.strip()
-                == "0",
-                "bracketed paste disabled",
-            )
+                # Disable bracketed paste so plain `sh` executes the pasted command cleanly.
+                env.tmux("send-keys", "-t", worker_pane, "printf '\\033[?2004l'", "Enter")
+                wait_until(
+                    lambda: env.tmux(
+                        "display-message", "-p", "-t", worker_pane, "#{bracket_paste_flag}"
+                    ).stdout.strip()
+                    == "0",
+                    "bracketed paste disabled",
+                )
             sent = json.loads(
                 env.tnx(
                     "ctl",

@@ -132,6 +132,11 @@ structured commands that never open a popup or post tmux status messages:
 | `tnx ctl spawn [--cwd DIR] [--window] [--horizontal\|--vertical] [--role ROLE] [--note NOTE] [--json] [-- CMD...]` | Spawn a detached pane/window without stealing focus, safely escaping `#` in directory paths |
 | `tnx ctl tag <pane_id> [--role ROLE\|--clear-role] [--note NOTE\|--clear-note] [--json]` | Set or clear semantic `@tnx_role` / `@tnx_note` pane tags |
 
+For agent input, use `--expect-cmd codex --match-procs --expect-bracket-paste`.
+Only foreground jobs qualify, including common interpreter wrappers.
+The paste check refuses delivery when tmux cannot report `bracket_paste_flag`
+(as on tmux 3.4 and 3.5a). A dry run checks the same conditions.
+
 Inside the native picker:
 
 | Key | Action |
