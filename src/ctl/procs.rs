@@ -1,0 +1,189 @@
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::Path,
+    process::Command,
+};
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub comm: String,
+    pub args: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProcessTable {
+    by_pid: HashMap<u32, ProcessInfo>,
+    children_by_ppid: HashMap<u32, Vec<u32>>,
+}
+
+impl ProcessTable {
+    pub fn snapshot() -> Result<Self> {
+        let output = Command::new("ps")
+            .args(["-eo", "pid=,ppid=,comm=,args="])
+            .output()
+            .context("failed to run ps to inspect pane process trees")?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "ps failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(Self::parse(&String::from_utf8_lossy(&output.stdout)))
+    }
+
+    pub fn parse(output: &str) -> Self {
+        let mut by_pid = HashMap::new();
+        let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+        for line in output.lines() {
+            let Some(info) = parse_ps_line(line) else {
+                continue;
+            };
+            children_by_ppid
+                .entry(info.ppid)
+                .or_default()
+                .push(info.pid);
+            by_pid.insert(info.pid, info);
+        }
+        Self {
+            by_pid,
+            children_by_ppid,
+        }
+    }
+
+    /// Return the pane root process followed by its descendants in breadth-first order.
+    pub fn subtree(&self, root_pid: u32) -> Vec<ProcessInfo> {
+        let mut result = Vec::new();
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(root_pid);
+        visited.insert(root_pid);
+        while let Some(pid) = queue.pop_front() {
+            if let Some(info) = self.by_pid.get(&pid) {
+                result.push(info.clone());
+            }
+            if let Some(children) = self.children_by_ppid.get(&pid) {
+                for &child in children {
+                    if visited.insert(child) {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    /// Return descendant processes strictly below `root_pid`.
+    pub fn descendants(&self, root_pid: u32) -> Vec<ProcessInfo> {
+        let mut tree = self.subtree(root_pid);
+        tree.retain(|proc| proc.pid != root_pid);
+        tree
+    }
+}
+
+fn parse_ps_line(line: &str) -> Option<ProcessInfo> {
+    let trimmed = line.trim_start();
+    let (pid_str, rest) = split_first_word(trimmed)?;
+    let (ppid_str, rest) = split_first_word(rest)?;
+    let (comm, rest) = split_first_word(rest)?;
+    let pid = pid_str.parse::<u32>().ok()?;
+    let ppid = ppid_str.parse::<u32>().ok()?;
+    let args = rest.trim().to_string();
+    Some(ProcessInfo {
+        pid,
+        ppid,
+        comm: comm.to_string(),
+        args: if args.is_empty() {
+            comm.to_string()
+        } else {
+            args
+        },
+    })
+}
+
+fn split_first_word(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.find(char::is_whitespace) {
+        Some(idx) => Some((&trimmed[..idx], trimmed[idx..].trim_start())),
+        None => Some((trimmed, "")),
+    }
+}
+
+/// Match a target command name against either the pane's foreground command
+/// or any process in its subtree (catching wrappers like `node .../codex`).
+pub fn matches_command(
+    pane_command: &str,
+    subtree: &[ProcessInfo],
+    expected: &[String],
+    match_procs: bool,
+) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    if expected
+        .iter()
+        .any(|needle| pane_command.eq_ignore_ascii_case(needle))
+    {
+        return true;
+    }
+    if !match_procs {
+        return false;
+    }
+    subtree
+        .iter()
+        .any(|proc| expected.iter().any(|needle| process_matches(proc, needle)))
+}
+
+fn process_matches(proc: &ProcessInfo, needle: &str) -> bool {
+    if basename_matches(&proc.comm, needle) {
+        return true;
+    }
+    // Check argv tokens (basename match on paths like `/usr/local/bin/codex` or `node .../codex`).
+    for token in proc.args.split_whitespace().take(4) {
+        if basename_matches(token, needle) {
+            return true;
+        }
+    }
+    false
+}
+
+fn basename_matches(token: &str, needle: &str) -> bool {
+    let cleaned = token.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')'));
+    if cleaned.eq_ignore_ascii_case(needle) {
+        return true;
+    }
+    Path::new(cleaned)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{matches_command, ProcessTable};
+
+    #[test]
+    fn builds_subtree_and_matches_wrapped_agents() {
+        let sample = "\
+  100     1 zsh        -zsh
+  101   100 node       node /home/user/.npm/bin/codex --no-alt-screen
+  102   101 cargo      cargo test --locked
+  200     1 bash       bash
+";
+        let table = ProcessTable::parse(sample);
+        let tree = table.subtree(100);
+        assert_eq!(tree.len(), 3);
+        assert_eq!(table.descendants(100).len(), 2);
+
+        assert!(!matches_command("node", &tree, &["codex".into()], false));
+        assert!(matches_command("node", &tree, &["codex".into()], true));
+        assert!(!matches_command("node", &tree, &["agy".into()], true));
+    }
+}

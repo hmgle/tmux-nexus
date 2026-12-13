@@ -73,3 +73,5 @@ jobs:
         run: bash tests/manage-integration.sh
       - name: Run manager popup integration tests
         run: uv run --no-project python tests/manage-popup-integration.py
+      - name: Run ctl integration tests
+        run: uv run --no-project python tests/ctl-integration.py

@@ -227,6 +227,16 @@ impl TmuxClient {
     {
         let _ = self.output(args);
     }
+
+    pub fn spawn_wait_for(&self, channel: &str) -> Result<Child> {
+        self.command()
+            .args(["wait-for", channel])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to spawn tmux wait-for {channel}"))
+    }
 }
 
 fn terminate_children(children: Vec<(Vec<OsString>, Child)>) {
