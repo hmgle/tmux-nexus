@@ -1,14 +1,10 @@
 use std::{
     process::Child,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
-    },
     thread,
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use clap::Args;
 use regex::Regex;
 use serde::Serialize;
@@ -91,7 +87,7 @@ struct LivePaneState {
     hook: Option<HookState>,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct WaitJsonOutput {
     pane_id: String,
     status: String,
@@ -114,93 +110,46 @@ struct WaitJsonOutput {
     tail: Vec<String>,
 }
 
+// Keep the wait-for client owned by the polling loop. A detached spawning
+// thread could outlive cleanup when an immediate match races its startup.
 struct HookChannelWatcher {
-    stop: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
-    rx: mpsc::Receiver<()>,
+    channel: String,
+    child: Option<Child>,
 }
 
 impl HookChannelWatcher {
-    fn start(client: tmux::TmuxClient, channel: String) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let (tx, rx) = mpsc::channel();
-
-        let thread_stop = Arc::clone(&stop);
-        let thread_child = Arc::clone(&child_slot);
-        thread::spawn(move || {
-            while !thread_stop.load(Ordering::Relaxed) {
-                let Ok(spawned) = client.spawn_wait_for(&channel) else {
+    fn wait(&mut self, client: &tmux::TmuxClient, duration: Duration) {
+        let started = Instant::now();
+        if self.child.is_none() {
+            self.child = client.spawn_wait_for(&self.channel).ok();
+        }
+        while let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.child = None;
+                    if status.success() {
+                        return;
+                    }
                     break;
-                };
-                if let Ok(mut guard) = thread_child.lock() {
-                    *guard = Some(spawned);
                 }
-                let status = loop {
-                    if thread_stop.load(Ordering::Relaxed) {
-                        kill_child(&thread_child);
+                Ok(None) => {
+                    let remaining = duration.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
                         return;
                     }
-                    let done = if let Ok(mut guard) = thread_child.lock() {
-                        match guard.as_mut().map(Child::try_wait) {
-                            Some(Ok(Some(status))) => {
-                                *guard = None;
-                                Some(status)
-                            }
-                            Some(Ok(None)) => None,
-                            _ => {
-                                *guard = None;
-                                return;
-                            }
-                        }
-                    } else {
-                        return;
-                    };
-                    if let Some(status) = done {
-                        break status;
-                    }
-                    thread::sleep(Duration::from_millis(50));
-                };
-                if thread_stop.load(Ordering::Relaxed) {
-                    return;
+                    thread::sleep(remaining.min(Duration::from_millis(50)));
                 }
-                if status.success() {
-                    if tx.send(()).is_err() {
-                        return;
-                    }
-                } else {
-                    // Server unreachable or channel error; avoid tight spin.
-                    thread::sleep(Duration::from_millis(200));
-                }
+                Err(_) => break,
             }
-        });
-
-        Self {
-            stop,
-            child: child_slot,
-            rx,
         }
-    }
-
-    fn wait_timeout(&self, duration: Duration) -> bool {
-        let received = self.rx.recv_timeout(duration).is_ok();
-        if received {
-            while self.rx.try_recv().is_ok() {}
-        }
-        received
+        // Poll normally if wait-for is unavailable.
+        thread::sleep(duration.saturating_sub(started.elapsed()));
     }
 }
 
 impl Drop for HookChannelWatcher {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        kill_child(&self.child);
-    }
-}
-
-fn kill_child(slot: &Arc<Mutex<Option<Child>>>) {
-    if let Ok(mut guard) = slot.lock() {
-        if let Some(mut child) = guard.take() {
+        if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -208,389 +157,186 @@ fn kill_child(slot: &Arc<Mutex<Option<Child>>>) {
 }
 
 pub fn run(client: &tmux::TmuxClient, args: WaitArgs) -> Result<()> {
-    if let Err(err) = validate_pane_id(&args.pane) {
-        return Err(ExitError::with_message(2, format!("{err:#}")).into());
-    }
+    let outcome =
+        wait(client, &args).map_err(|err| ExitError::with_message(2, format!("{err:#}")))?;
+    let code = i32::from(outcome.status == "timeout");
+    emit_wait_outcome(&args, outcome, code)
+}
+
+fn wait(client: &tmux::TmuxClient, args: &WaitArgs) -> Result<WaitJsonOutput> {
+    validate_pane_id(&args.pane)?;
     if args.until.is_none()
         && args.until_regex.is_none()
         && !args.hook
         && args.idle.is_none()
         && !args.exit
     {
-        return Err(ExitError::with_message(
-            2,
-            "wait requires at least one condition: --until, --until-regex, --hook, --idle, or --exit",
-        )
-        .into());
+        bail!("wait requires at least one condition: --until, --until-regex, --hook, --idle, or --exit");
     }
-    if let Some(idle) = args.idle {
-        if !idle.is_finite() || idle < 0.0 {
-            return Err(
-                ExitError::with_message(2, "--idle must be a non-negative finite number").into(),
-            );
-        }
-    }
-
-    let regex = match args.until_regex.as_deref() {
-        Some(pattern) => match Regex::new(pattern) {
-            Ok(re) => Some(re),
-            Err(err) => {
-                return Err(ExitError::with_message(
-                    2,
-                    format!("invalid --until-regex '{pattern}': {err}"),
-                )
-                .into());
-            }
-        },
-        None => None,
-    };
-
+    let idle_duration = args
+        .idle
+        .map(Duration::try_from_secs_f64)
+        .transpose()
+        .context("--idle must be a non-negative finite duration")?;
+    let regex = args
+        .until_regex
+        .as_deref()
+        .map(Regex::new)
+        .transpose()
+        .context("invalid --until-regex")?;
     let expected_cmds = parse_csv(args.expect_cmd.as_deref());
-    let initial_state = query_live_pane_state(client, &args.pane);
-    let Some(initial_state) = initial_state else {
-        if args.exit {
-            return emit_wait_outcome(
-                &args,
-                WaitJsonOutput {
-                    pane_id: args.pane.clone(),
-                    status: "exited".into(),
-                    matched: false,
-                    elapsed_ms: 0,
-                    changed: false,
-                    last_change_ms_ago: 0,
-                    pane_dead: true,
-                    command: None,
-                    matched_line: None,
-                    cursor: None,
-                    hook: None,
-                    active_children: Vec::new(),
-                    tail: Vec::new(),
-                },
-                0,
-            );
-        }
-        return Err(
-            ExitError::with_message(2, format!("pane {} does not exist", args.pane)).into(),
-        );
+    let mut baseline = args.since_hook_seq;
+    let mut observed_pane = false;
+    let query = |observed: bool| {
+        query_live_pane_state(client, &args.pane).or_else(|err| {
+            // Closing the last pane also removes the server socket.
+            let message = err.to_string();
+            if args.exit
+                && observed
+                && (message.contains("no server running")
+                    || message.contains("No such file or directory")
+                    || message.contains("server exited"))
+            {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        })
     };
-
-    let baseline_hook_seq = args
-        .since_hook_seq
-        .unwrap_or_else(|| initial_state.hook.as_ref().and_then(|h| h.seq).unwrap_or(0));
-
-    let watcher = if args.hook {
-        let channel = args
+    let mut watcher = args.hook.then(|| HookChannelWatcher {
+        channel: args
             .hook_channel
             .clone()
-            .unwrap_or_else(|| format!("tnj-pane-{}", args.pane));
-        Some(HookChannelWatcher::start(client.clone(), channel))
-    } else {
-        None
-    };
-
+            .unwrap_or_else(|| format!("tnj-pane-{}", args.pane)),
+        child: None,
+    });
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(args.timeout);
+    let timeout = Duration::from_secs(args.timeout);
     let poll_interval = Duration::from_millis(args.interval_ms.max(50));
-    let idle_duration = args.idle.map(Duration::from_secs_f64);
-    let permission_grace = Duration::from_millis(args.permission_grace_ms);
-
-    let mut initial_hash: Option<String> = None;
-    let mut last_hash: Option<String> = None;
+    let grace = Duration::from_millis(args.permission_grace_ms);
+    let mut pending_permission: Option<(u64, Instant)> = None;
+    let mut last_hash = None;
     let mut last_change = started;
     let mut changed = false;
-    let mut pending_permission: Option<(u64, Instant)> = None;
 
     loop {
-        let now = Instant::now();
-        let elapsed_ms = now.duration_since(started).as_millis() as u64;
-
-        let Some(live) = query_live_pane_state(client, &args.pane) else {
-            if args.exit {
-                return emit_wait_outcome(
-                    &args,
-                    WaitJsonOutput {
-                        pane_id: args.pane.clone(),
-                        status: "exited".into(),
-                        matched: false,
-                        elapsed_ms,
-                        changed,
-                        last_change_ms_ago: now.duration_since(last_change).as_millis() as u64,
-                        pane_dead: true,
-                        command: None,
-                        matched_line: None,
-                        cursor: None,
-                        hook: None,
-                        active_children: Vec::new(),
-                        tail: Vec::new(),
-                    },
-                    0,
-                );
-            }
-            return Err(ExitError::with_message(
-                2,
-                format!("pane {} disappeared while waiting", args.pane),
-            )
-            .into());
+        let mut result = WaitJsonOutput {
+            pane_id: args.pane.clone(),
+            changed,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            last_change_ms_ago: last_change.elapsed().as_millis() as u64,
+            ..Default::default()
         };
-
-        if args.exit {
-            let cmd_exited = !expected_cmds.is_empty()
-                && !matches_command(&live.command, &[], &expected_cmds, false);
-            if live.dead || cmd_exited {
-                let tail = capture_tail_best_effort(client, &args.pane, args.tail);
-                return emit_wait_outcome(
-                    &args,
-                    WaitJsonOutput {
-                        pane_id: args.pane.clone(),
-                        status: "exited".into(),
-                        matched: false,
-                        elapsed_ms,
-                        changed,
-                        last_change_ms_ago: now.duration_since(last_change).as_millis() as u64,
-                        pane_dead: live.dead,
-                        command: Some(live.command),
-                        matched_line: None,
-                        cursor: None,
-                        hook: live.hook,
-                        active_children: Vec::new(),
-                        tail,
-                    },
-                    0,
-                );
+        let Some(live) = query(observed_pane)? else {
+            if !args.exit {
+                bail!("pane {} does not exist", args.pane);
             }
+            result.status = "exited".into();
+            result.pane_dead = true;
+            return Ok(result);
+        };
+        observed_pane = true;
+        let exited = live.dead || !matches_command(&live.command, &[], &expected_cmds, false);
+        result.pane_dead = live.dead;
+        result.command = Some(live.command);
+        result.hook = live.hook;
+        if args.exit && exited {
+            result.status = "exited".into();
+            result.tail = capture_tail_best_effort(client, &args.pane, args.tail);
+            return Ok(result);
         }
 
-        let need_capture = args.until.is_some()
-            || regex.is_some()
-            || idle_duration.is_some()
-            || hook_advanced(&live.hook, baseline_hook_seq);
-
+        let seq = result.hook.as_ref().and_then(|hook| hook.seq).unwrap_or(0);
+        let advanced = args.hook && hook_advanced(&result.hook, *baseline.get_or_insert(seq));
+        let need_capture =
+            args.until.is_some() || regex.is_some() || idle_duration.is_some() || advanced;
         let lines = if need_capture {
-            Some(
-                capture_trimmed_lines(client, &args.pane, true, true, false)
-                    .map_err(|err| ExitError::with_message(2, format!("{err:#}")))?,
-            )
-        } else {
-            None
-        };
-
-        if let Some(lines_ref) = lines.as_deref() {
-            let hash = hash_lines(lines_ref);
-            if initial_hash.is_none() {
-                initial_hash = Some(hash.clone());
-                last_hash = Some(hash);
-            } else if last_hash.as_deref() != Some(hash.as_str()) {
-                last_hash = Some(hash);
-                last_change = now;
+            let lines = match capture_trimmed_lines(client, &args.pane, true, true, false) {
+                Ok(lines) => lines,
+                Err(_) if args.exit && query(true)?.is_none() => {
+                    result.status = "exited".into();
+                    result.pane_dead = true;
+                    return Ok(result);
+                }
+                Err(err) => return Err(err),
+            };
+            let hash = hash_lines(&lines);
+            if last_hash.as_ref().is_some_and(|old| old != &hash) {
+                last_change = Instant::now();
                 changed = true;
             }
-
-            if let Some(matched_line) = find_match(
-                lines_ref,
+            last_hash = Some(hash);
+            result.matched_line = find_match(
+                &lines,
                 args.since,
                 args.overlap,
                 args.until.as_deref(),
                 regex.as_ref(),
-            ) {
-                return emit_wait_outcome(
-                    &args,
-                    WaitJsonOutput {
-                        pane_id: args.pane.clone(),
-                        status: "matched".into(),
-                        matched: true,
-                        elapsed_ms,
-                        changed,
-                        last_change_ms_ago: now.duration_since(last_change).as_millis() as u64,
-                        pane_dead: live.dead,
-                        command: Some(live.command),
-                        matched_line: Some(matched_line),
-                        cursor: Some(lines_ref.len()),
-                        hook: live.hook,
-                        active_children: Vec::new(),
-                        tail: tail_slice(lines_ref, args.tail),
-                    },
-                    0,
-                );
-            }
-        }
-
-        if args.hook {
-            if let Some(hook) = live.hook.as_ref() {
-                if let Some(seq) = hook.seq.filter(|&s| s > baseline_hook_seq) {
-                    let kind = hook.kind.as_deref().unwrap_or("complete");
-                    let event = hook.event.as_deref().unwrap_or("");
-                    if kind == "attention" {
-                        if event == "PermissionRequest" && !permission_grace.is_zero() {
-                            match pending_permission {
-                                Some((seen_seq, seen_at))
-                                    if seen_seq == seq
-                                        && now.duration_since(seen_at) >= permission_grace =>
-                                {
-                                    let tail = lines
-                                        .as_deref()
-                                        .map(|l| tail_slice(l, args.tail))
-                                        .unwrap_or_else(|| {
-                                            capture_tail_best_effort(client, &args.pane, args.tail)
-                                        });
-                                    return emit_wait_outcome(
-                                        &args,
-                                        WaitJsonOutput {
-                                            pane_id: args.pane.clone(),
-                                            status: "attention".into(),
-                                            matched: false,
-                                            elapsed_ms,
-                                            changed,
-                                            last_change_ms_ago: now
-                                                .duration_since(last_change)
-                                                .as_millis()
-                                                as u64,
-                                            pane_dead: live.dead,
-                                            command: Some(live.command),
-                                            matched_line: None,
-                                            cursor: lines.as_ref().map(Vec::len),
-                                            hook: live.hook,
-                                            active_children: active_children_for(live.pid),
-                                            tail,
-                                        },
-                                        0,
-                                    );
-                                }
-                                Some((seen_seq, _)) if seen_seq == seq => {}
-                                _ => {
-                                    pending_permission = Some((seq, now));
-                                }
-                            }
-                        } else {
-                            let tail = lines
-                                .as_deref()
-                                .map(|l| tail_slice(l, args.tail))
-                                .unwrap_or_else(|| {
-                                    capture_tail_best_effort(client, &args.pane, args.tail)
-                                });
-                            return emit_wait_outcome(
-                                &args,
-                                WaitJsonOutput {
-                                    pane_id: args.pane.clone(),
-                                    status: "attention".into(),
-                                    matched: false,
-                                    elapsed_ms,
-                                    changed,
-                                    last_change_ms_ago: now.duration_since(last_change).as_millis()
-                                        as u64,
-                                    pane_dead: live.dead,
-                                    command: Some(live.command),
-                                    matched_line: None,
-                                    cursor: lines.as_ref().map(Vec::len),
-                                    hook: live.hook,
-                                    active_children: active_children_for(live.pid),
-                                    tail,
-                                },
-                                0,
-                            );
-                        }
-                    } else {
-                        // Hook reports turn complete. If --until was also set, we already checked
-                        // for a match above; reporting hook_complete lets the caller immediately
-                        // inspect a turn that finished without markers.
-                        let tail = lines
-                            .as_deref()
-                            .map(|l| tail_slice(l, args.tail))
-                            .unwrap_or_else(|| {
-                                capture_tail_best_effort(client, &args.pane, args.tail)
-                            });
-                        return emit_wait_outcome(
-                            &args,
-                            WaitJsonOutput {
-                                pane_id: args.pane.clone(),
-                                status: "hook_complete".into(),
-                                matched: false,
-                                elapsed_ms,
-                                changed,
-                                last_change_ms_ago: now.duration_since(last_change).as_millis()
-                                    as u64,
-                                pane_dead: live.dead,
-                                command: Some(live.command),
-                                matched_line: None,
-                                cursor: lines.as_ref().map(Vec::len),
-                                hook: live.hook,
-                                active_children: active_children_for(live.pid),
-                                tail,
-                            },
-                            0,
-                        );
-                    }
-                }
-            }
-        }
-
-        if let Some(idle_needed) = idle_duration {
-            if now.duration_since(last_change) >= idle_needed {
-                let children = if args.require_no_children {
-                    active_children_for(live.pid)
-                } else {
-                    Vec::new()
-                };
-                if !args.require_no_children || children.is_empty() {
-                    let tail = lines
-                        .as_deref()
-                        .map(|l| tail_slice(l, args.tail))
-                        .unwrap_or_default();
-                    return emit_wait_outcome(
-                        &args,
-                        WaitJsonOutput {
-                            pane_id: args.pane.clone(),
-                            status: "idle".into(),
-                            matched: false,
-                            elapsed_ms,
-                            changed,
-                            last_change_ms_ago: now.duration_since(last_change).as_millis() as u64,
-                            pane_dead: live.dead,
-                            command: Some(live.command),
-                            matched_line: None,
-                            cursor: lines.as_ref().map(Vec::len),
-                            hook: live.hook,
-                            active_children: children,
-                            tail,
-                        },
-                        0,
-                    );
-                }
-            }
-        }
-
-        if now >= deadline {
-            let final_lines = lines
-                .or_else(|| capture_trimmed_lines(client, &args.pane, true, true, false).ok())
-                .unwrap_or_default();
-            let tail = tail_slice(&final_lines, args.tail);
-            let children = active_children_for(live.pid);
-            return emit_wait_outcome(
-                &args,
-                WaitJsonOutput {
-                    pane_id: args.pane.clone(),
-                    status: "timeout".into(),
-                    matched: false,
-                    elapsed_ms,
-                    changed,
-                    last_change_ms_ago: now.duration_since(last_change).as_millis() as u64,
-                    pane_dead: live.dead,
-                    command: Some(live.command),
-                    matched_line: None,
-                    cursor: Some(final_lines.len()),
-                    hook: live.hook,
-                    active_children: children,
-                    tail,
-                },
-                1,
             );
+            Some(lines)
+        } else {
+            None
+        };
+
+        let mut delay = poll_interval;
+        let mut status = result.matched_line.as_ref().map(|_| "matched");
+        if status.is_none() && advanced {
+            let hook = result.hook.as_ref().expect("advanced hook has sequence");
+            if hook.kind.as_deref() != Some("attention") {
+                status = Some("hook_complete");
+            } else if hook.event.as_deref() == Some("PermissionRequest") {
+                let seen = pending_permission
+                    .filter(|(previous, _)| *previous == seq)
+                    .map(|(_, seen)| seen)
+                    .unwrap_or_else(Instant::now);
+                pending_permission = Some((seq, seen));
+                if seen.elapsed() >= grace {
+                    status = Some("attention");
+                } else {
+                    delay = delay.min(grace.saturating_sub(seen.elapsed()));
+                }
+            } else {
+                status = Some("attention");
+            }
         }
 
-        let remaining = deadline.saturating_duration_since(now);
-        let sleep_for = remaining.min(poll_interval);
-        if let Some(w) = watcher.as_ref() {
-            let _ = w.wait_timeout(sleep_for);
+        if let Some(idle) = idle_duration.filter(|_| status.is_none()) {
+            let remaining = idle.saturating_sub(last_change.elapsed());
+            if !remaining.is_zero() {
+                delay = delay.min(remaining);
+            } else if !args.require_no_children
+                || ProcessTable::snapshot()?.descendants(live.pid).is_empty()
+            {
+                status = Some("idle");
+            }
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() && status.is_none() {
+            status = Some("timeout");
+        }
+        if let Some(status) = status {
+            result.status = status.into();
+            result.matched = result.matched_line.is_some();
+            result.elapsed_ms = started.elapsed().as_millis() as u64;
+            result.last_change_ms_ago = last_change.elapsed().as_millis() as u64;
+            result.changed = changed;
+            let lines =
+                lines.or_else(|| capture_trimmed_lines(client, &args.pane, true, true, false).ok());
+            if let Some(lines) = lines {
+                result.cursor = Some(lines.len());
+                result.tail = tail_slice(&lines, args.tail);
+            }
+            if matches!(status, "attention" | "hook_complete" | "timeout") {
+                result.active_children = active_children_for(live.pid);
+            }
+            return Ok(result);
+        }
+
+        let delay = remaining.min(delay);
+        if let Some(watcher) = &mut watcher {
+            watcher.wait(client, delay);
         } else {
-            thread::sleep(sleep_for);
+            thread::sleep(delay);
         }
     }
 }
@@ -627,7 +373,10 @@ fn hook_advanced(hook: &Option<HookState>, baseline_seq: u64) -> bool {
         .is_some_and(|seq| seq > baseline_seq)
 }
 
-fn query_live_pane_state(client: &tmux::TmuxClient, pane_id: &str) -> Option<LivePaneState> {
+fn query_live_pane_state(
+    client: &tmux::TmuxClient,
+    pane_id: &str,
+) -> Result<Option<LivePaneState>> {
     let fields = [
         "#{pane_id}",
         "#{pane_pid}",
@@ -641,13 +390,11 @@ fn query_live_pane_state(client: &tmux::TmuxClient, pane_id: &str) -> Option<Liv
         "#{@tnj_summary}",
     ];
     let fmt = fields.join(&FIELD_SEP.to_string());
-    let raw = client
-        .stdout(["display-message", "-p", "-t", pane_id, fmt.as_str()])
-        .ok()?;
+    let raw = client.stdout(["display-message", "-p", "-t", pane_id, fmt.as_str()])?;
     let line = raw.trim_end_matches(['\r', '\n']);
     let mut parts = line.split(FIELD_SEP);
-    if parts.next()? != pane_id {
-        return None;
+    if parts.next() != Some(pane_id) {
+        return Ok(None);
     }
     let pid = parts.next().unwrap_or_default().parse().unwrap_or_default();
     let command = parts.next().unwrap_or_default().to_string();
@@ -659,12 +406,12 @@ fn query_live_pane_state(client: &tmux::TmuxClient, pane_id: &str) -> Option<Liv
     let event = parts.next().unwrap_or_default();
     let summary = parts.next().unwrap_or_default();
     let hook = HookState::from_fields(seq, ts, agent, kind, event, summary);
-    Some(LivePaneState {
+    Ok(Some(LivePaneState {
         pid,
         command,
         dead,
         hook,
-    })
+    }))
 }
 
 fn find_match(

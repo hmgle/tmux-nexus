@@ -419,6 +419,8 @@ def run_tests() -> None:
                     "--hook",
                     "--since-hook-seq",
                     "3",
+                    "--interval-ms",
+                    "4000",
                     "--timeout",
                     "5",
                     "--json",
@@ -516,9 +518,32 @@ def run_tests() -> None:
             assert to_data["status"] == "timeout"
             assert any("sleep" in p["comm"] or "sleep" in p["args"] for p in to_data["active_children"])
 
+            # A large poll interval must not postpone an earlier idle deadline.
+            idle = json.loads(env.tnx(
+                "ctl", "wait", worker_pane, "--idle", "0.1", "--timeout", "4",
+                "--interval-ms", "4000", "--json",
+            ).stdout)
+            assert idle["status"] == "idle" and idle["elapsed_ms"] < 2000
+            huge_idle = env.tnx("ctl", "wait", worker_pane, "--idle", "1e100", check=False)
+            assert huge_idle.returncode == 2
+            env.tnx("ctl", "wait", worker_pane, "--idle", "0", "--timeout", str(2**64 - 1))
+            exited = json.loads(env.tnx(
+                "ctl", "wait", window["pane_id"], "--exit", "--json",
+            ).stdout)
+            assert exited["status"] == "exited"
             # 11. Invalid pane ID returns exit code 2.
             bad_wait = env.tnx("ctl", "wait", "not-a-pane", "--idle", "1", check=False)
             assert bad_wait.returncode == 2
+
+            # Losing the last pane also takes down its isolated server.
+            env.tmux("kill-pane", "-t", worker_pane)
+            closer = threading.Timer(0.35, env.tmux, args=("kill-pane", "-t", origin_pane))
+            closer.start()
+            try:
+                last = env.tnx("ctl", "wait", origin_pane, "--exit", "--timeout", "3", "--json")
+                assert json.loads(last.stdout)["status"] == "exited"
+            finally:
+                closer.join()
 
             print("ctl-integration.py: all assertions passed")
         finally:

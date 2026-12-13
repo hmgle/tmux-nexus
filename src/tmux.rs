@@ -240,7 +240,7 @@ impl TmuxClient {
 
     pub fn spawn_wait_for(&self, channel: &str) -> Result<Child> {
         self.command()
-            .args(["wait-for", channel])
+            .args(["wait-for", "--", &escape_tmux_arg(channel)])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
