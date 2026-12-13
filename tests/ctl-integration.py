@@ -106,6 +106,12 @@ def run_tests() -> None:
             origin_pane = env.tmux("display-message", "-p", "-t", "work:main", "#{pane_id}").stdout.strip()
             assert origin_pane.startswith("%"), origin_pane
 
+            # A linked window must not make a single sender look ambiguous.
+            env.tmux("new-session", "-d", "-s", "linked", "-t", "work")
+            sender = json.loads(env.tnx("ctl", "panes", "--target", origin_pane, "--json").stdout)
+            assert sender["count"] == 1 and sender["panes"][0]["pane_id"] == origin_pane
+            env.tmux("kill-session", "-t", "linked")
+
             # 1. Spawn pane in directory with '#' + role/note tags without stealing focus.
             hash_dir = tmpdir / "proj#1"
             hash_dir.mkdir()

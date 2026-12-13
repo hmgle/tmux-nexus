@@ -257,36 +257,34 @@ fn list_panes(
     self_pane: Option<&str>,
 ) -> Result<Vec<PaneRecord>> {
     let fmt = pane_format_string();
+    // A linked window appears once per session in list-panes -a. A
+    // specific pane ID must resolve to one record for sender validation.
+    if target.is_some() || scope == CtlScope::Pane {
+        let mut query = vec!["display-message", "-p"];
+        if let Some(pane) = target.or(self_pane) {
+            query.extend(["-t", pane]);
+        }
+        query.push(&fmt);
+        let raw = client.stdout(query)?;
+        return Ok(parse_pane_rows(&raw, self_pane));
+    }
     let output = match scope {
         CtlScope::All => client.stdout(["list-panes", "-a", "-F", fmt.as_str()])?,
         CtlScope::Session => {
-            if let Some(pane) = target.or(self_pane) {
+            if let Some(pane) = self_pane {
                 client.stdout(["list-panes", "-s", "-t", pane, "-F", fmt.as_str()])?
             } else {
                 client.stdout(["list-panes", "-s", "-F", fmt.as_str()])?
             }
         }
         CtlScope::Window => {
-            if let Some(pane) = target.or(self_pane) {
+            if let Some(pane) = self_pane {
                 client.stdout(["list-panes", "-t", pane, "-F", fmt.as_str()])?
             } else {
                 client.stdout(["list-panes", "-F", fmt.as_str()])?
             }
         }
-        CtlScope::Pane => {
-            let pane = target
-                .map(ToOwned::to_owned)
-                .or_else(|| self_pane.map(ToOwned::to_owned))
-                .or_else(|| client.try_stdout(["display-message", "-p", "#{pane_id}"]));
-            let Some(pane) = pane else {
-                return Ok(Vec::new());
-            };
-            let all = client.stdout(["list-panes", "-a", "-F", fmt.as_str()])?;
-            return Ok(parse_pane_rows(&all, self_pane)
-                .into_iter()
-                .filter(|record| record.pane_id == pane)
-                .collect());
-        }
+        CtlScope::Pane => unreachable!("handled above"),
     };
     Ok(parse_pane_rows(&output, self_pane))
 }
@@ -307,7 +305,7 @@ pub(crate) fn parse_pane_row(line: &str, self_pane: Option<&str>) -> Option<Pane
     let window_index = parts.next()?.to_string();
     let window_name = parts.next()?.to_string();
     let pane_id = parts.next()?.to_string();
-    if pane_id.is_empty() {
+    if validate_pane_id(&pane_id).is_err() {
         return None;
     }
     let pane_index = parts.next().unwrap_or_default().to_string();
