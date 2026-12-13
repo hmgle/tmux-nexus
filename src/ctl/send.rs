@@ -42,7 +42,7 @@ pub struct SendArgs {
     /// Comma-separated allowed foreground command names (e.g. codex,agy)
     #[arg(long = "expect-cmd", value_name = "COMMANDS")]
     pub expect_cmd: Option<String>,
-    /// Also allow --expect-cmd to match wrapped child/ancestor processes in the pane subtree
+    /// Also allow --expect-cmd to match wrappers in the foreground process group
     #[arg(long = "match-procs")]
     pub match_procs: bool,
     /// Require target pane to have bracketed paste mode enabled (bracket_paste_flag == 1)
@@ -51,7 +51,7 @@ pub struct SendArgs {
     /// Do not use tmux paste-buffer -p (disable bracketed paste wrapping)
     #[arg(long = "no-bracketed-paste")]
     pub no_bracketed_paste: bool,
-    /// Allow control characters in payload (default rejects C0/C1 control chars except LF)
+    /// Allow control characters in payload (default rejects C0/C1 control chars except LF and tab)
     #[arg(long = "allow-control")]
     pub allow_control: bool,
     /// Allow sending to the caller's own $TMUX_PANE
@@ -133,6 +133,9 @@ pub fn run(client: &tmux::TmuxClient, args: SendArgs) -> Result<()> {
     check_not_self(&args.pane, args.allow_self)?;
 
     let expected_cmds = parse_csv(args.expect_cmd.as_deref());
+    if args.expect_cmd.is_some() && expected_cmds.is_empty() {
+        bail!("--expect-cmd requires a nonempty command name");
+    }
     let payload = if args.enter_only {
         None
     } else {
@@ -141,15 +144,18 @@ pub fn run(client: &tmux::TmuxClient, args: SendArgs) -> Result<()> {
         Some(raw)
     };
 
-    let state = check_receiver(
-        client,
-        &args.pane,
-        &expected_cmds,
-        args.match_procs,
-        args.expect_bracket_paste,
-        args.no_guard,
-    )?;
+    let receiver = || {
+        check_receiver(
+            client,
+            &args.pane,
+            &expected_cmds,
+            args.match_procs,
+            args.expect_bracket_paste,
+            args.no_guard,
+        )
+    };
 
+    let state = receiver()?;
     let pre_lines = capture_trimmed_lines(client, &args.pane, true, true, false)?;
     let cursor = pre_lines.len();
     let bytes = payload.as_ref().map_or(0, String::len);
@@ -181,14 +187,7 @@ pub fn run(client: &tmux::TmuxClient, args: SendArgs) -> Result<()> {
             .context("failed to load payload into temporary tmux buffer")?;
         let mut guard = BufferGuard::new(client, buffer_name.clone());
 
-        check_receiver(
-            client,
-            &args.pane,
-            &expected_cmds,
-            args.match_procs,
-            args.expect_bracket_paste,
-            args.no_guard,
-        )?;
+        receiver()?;
 
         let mut paste_args = vec!["paste-buffer", "-r", "-d", "-b", buffer_name.as_str()];
         if !args.no_bracketed_paste {
@@ -204,19 +203,13 @@ pub fn run(client: &tmux::TmuxClient, args: SendArgs) -> Result<()> {
             if args.delay_ms > 0 {
                 thread::sleep(Duration::from_millis(args.delay_ms));
             }
-            check_receiver(
-                client,
-                &args.pane,
-                &expected_cmds,
-                args.match_procs,
-                args.expect_bracket_paste,
-                args.no_guard,
-            )?;
+            receiver()?;
             client
                 .run(["send-keys", "-t", args.pane.as_str(), "Enter"])
                 .with_context(|| format!("failed to send Enter to pane {}", args.pane))?;
         }
     } else {
+        receiver()?;
         client
             .run(["send-keys", "-t", args.pane.as_str(), "Enter"])
             .with_context(|| format!("failed to send Enter to pane {}", args.pane))?;
@@ -283,7 +276,7 @@ pub(crate) fn validate_payload(text: &str, allow_control: bool) -> Result<()> {
     }
     if !allow_control && has_disallowed_control_chars(text) {
         bail!(
-            "payload contains disallowed control characters (only LF line endings are permitted by default; use --allow-control to override)"
+            "payload contains disallowed control characters (only LF and tab are permitted by default; use --allow-control to override)"
         );
     }
     Ok(())
@@ -371,7 +364,10 @@ fn check_receiver(
         );
     }
     if !expected_cmds.is_empty() {
-        let subtree = if match_procs && state.pid > 0 {
+        let subtree = if match_procs
+            && state.pid > 0
+            && !matches_command(&state.command, &[], expected_cmds, false)
+        {
             ProcessTable::snapshot()?.subtree(state.pid)
         } else {
             Vec::new()

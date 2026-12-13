@@ -489,6 +489,11 @@ def run_tests() -> None:
             # 10. Timeout returns exit code 1 with diagnostic JSON (including active_children).
             env.tmux("send-keys", "-t", worker_pane, "sleep 3 &", "Enter")
             time.sleep(0.2)
+            background = env.tnx(
+                "ctl", "send", worker_pane, "--expect-cmd", "sleep", "--match-procs",
+                "--text", "hi", "--dry-run", pane=origin_pane, check=False,
+            )
+            assert background.returncode != 0 and "expected command" in background.stderr
             timed_out = env.tnx(
                 "ctl",
                 "wait",

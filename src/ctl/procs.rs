@@ -11,6 +11,10 @@ use serde::Serialize;
 pub struct ProcessInfo {
     pub pid: u32,
     pub ppid: u32,
+    #[serde(skip)]
+    pgid: i32,
+    #[serde(skip)]
+    tpgid: i32,
     pub comm: String,
     pub args: String,
 }
@@ -24,7 +28,7 @@ pub struct ProcessTable {
 impl ProcessTable {
     pub fn snapshot() -> Result<Self> {
         let output = Command::new("ps")
-            .args(["-eo", "pid=,ppid=,comm=,args="])
+            .args(["-eo", "pid=,ppid=,pgid=,tpgid=,comm=,args="])
             .output()
             .context("failed to run ps to inspect pane process trees")?;
         if !output.status.success() {
@@ -89,6 +93,8 @@ fn parse_ps_line(line: &str) -> Option<ProcessInfo> {
     let trimmed = line.trim_start();
     let (pid_str, rest) = split_first_word(trimmed)?;
     let (ppid_str, rest) = split_first_word(rest)?;
+    let (pgid, rest) = split_first_word(rest)?;
+    let (tpgid, rest) = split_first_word(rest)?;
     let (comm, rest) = split_first_word(rest)?;
     let pid = pid_str.parse::<u32>().ok()?;
     let ppid = ppid_str.parse::<u32>().ok()?;
@@ -96,6 +102,8 @@ fn parse_ps_line(line: &str) -> Option<ProcessInfo> {
     Some(ProcessInfo {
         pid,
         ppid,
+        pgid: pgid.parse().ok()?,
+        tpgid: tpgid.parse().ok()?,
         comm: comm.to_string(),
         args: if args.is_empty() {
             comm.to_string()
@@ -117,7 +125,7 @@ fn split_first_word(input: &str) -> Option<(&str, &str)> {
 }
 
 /// Match a target command name against either the pane's foreground command
-/// or any process in its subtree (catching wrappers like `node .../codex`).
+/// or a wrapper in its foreground process group (catching wrappers like `node .../codex`).
 pub fn matches_command(
     pane_command: &str,
     subtree: &[ProcessInfo],
@@ -136,22 +144,35 @@ pub fn matches_command(
     if !match_procs {
         return false;
     }
-    subtree
-        .iter()
-        .any(|proc| expected.iter().any(|needle| process_matches(proc, needle)))
+    let Some(root) = subtree.first() else {
+        return false;
+    };
+    // Descendants can include background jobs or processes on another TTY.
+    root.tpgid > 0
+        && subtree.iter().any(|proc| {
+            proc.pgid == root.tpgid
+                && proc.tpgid == root.tpgid
+                && expected.iter().any(|needle| process_matches(proc, needle))
+        })
 }
 
 fn process_matches(proc: &ProcessInfo, needle: &str) -> bool {
     if basename_matches(&proc.comm, needle) {
         return true;
     }
-    // Check argv tokens (basename match on paths like `/usr/local/bin/codex` or `node .../codex`).
-    for token in proc.args.split_whitespace().take(4) {
-        if basename_matches(token, needle) {
-            return true;
-        }
+    // Only inspect the script position of an interpreter. An arbitrary
+    // argument (e.g. "vim codex" or "sh -c agy") is not an executable.
+    let interpreter = Path::new(&proc.comm).file_name().and_then(|s| s.to_str());
+    if !matches!(
+        interpreter,
+        Some("node" | "nodejs" | "bun" | "python" | "python3" | "sh" | "bash" | "zsh")
+    ) {
+        return false;
     }
-    false
+    proc.args
+        .split_whitespace()
+        .nth(1)
+        .is_some_and(|script| !script.starts_with('-') && basename_matches(script, needle))
 }
 
 fn basename_matches(token: &str, needle: &str) -> bool {
@@ -170,12 +191,32 @@ mod tests {
     use super::{matches_command, ProcessTable};
 
     #[test]
+    fn ignores_background_jobs_other_terminals_and_argument_names() {
+        let tree = ProcessTable::parse(
+            "\
+  100 1   100 101 sh    sh
+  101 100 101 101 vim   vim /tmp/codex
+  102 100 102 101 agy   agy
+  103 101 103 103 codex codex
+  104 101 101 101 sh    sh -c agy
+",
+        )
+        .subtree(100);
+        assert!(!matches_command(
+            "vim",
+            &tree,
+            &["agy".into(), "codex".into()],
+            true
+        ));
+    }
+
+    #[test]
     fn builds_subtree_and_matches_wrapped_agents() {
         let sample = "\
-  100     1 zsh        -zsh
-  101   100 node       node /home/user/.npm/bin/codex --no-alt-screen
-  102   101 cargo      cargo test --locked
-  200     1 bash       bash
+  100     1 100 101 zsh        -zsh
+  101   100 101 101 node       node /home/user/.npm/bin/codex --no-alt-screen
+  102   101 101 101 cargo      cargo test --locked
+  200     1 200 200 bash       bash
 ";
         let table = ProcessTable::parse(sample);
         let tree = table.subtree(100);
